@@ -1475,6 +1475,10 @@ def aser_report(mint,data):
     return '\n'.join(lines)
 
 
+def sentiment_button():
+    return {'text': '🌡️ Miedo y codicia', 'url': 'https://coinmarketcap.com/es/charts/fear-and-greed-index/'}
+
+
 def keyboard(mint, pair, preference='dexscreener'):
     urls = {'dexscreener': f'https://dexscreener.com/solana/{pair}',
             'dextools': f'https://www.dextools.io/app/en/solana/pair-explorer/{pair}'}
@@ -1491,6 +1495,7 @@ def keyboard(mint, pair, preference='dexscreener'):
         [{'text': '🔍 Escáner', 'callback_data': f'security:{mint}'}],
         [{'text': '🔄 Actualizar', 'callback_data': f'scan:{mint}'},
          {'text': 'ℹ Fuentes', 'callback_data': f'sources:{mint}'}],
+        [sentiment_button()],
     ]}
 
 
@@ -2584,7 +2589,7 @@ class Bot:
                     native, logos = self.scanner.native_card(asset)
                 except DataError:
                     return self.send(chat, f'La cotización de {esc(name)} (${esc(symbol)}) no está disponible ahora. Inténtalo más tarde.')
-                return self.send_card(chat, native, None, logos, project=(name, symbol, chain))
+                return self.send_card(chat, native, {'inline_keyboard': [[sentiment_button()]]}, logos, project=(name, symbol, chain))
             try:matches=self.scanner.search_ticker(arg)
             except DataError as error:return self.send(chat,esc(str(error),200))
             if len(matches)==1:
