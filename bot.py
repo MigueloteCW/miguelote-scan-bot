@@ -38,13 +38,14 @@ CHAIN_ALIASES = {'sol': 'solana', 'eth': 'ethereum', 'bnb': 'bsc', 'bnbchain': '
 
 # IDs identify native assets independently of symbols shared by unrelated tokens.
 NATIVE_COINS = {
+    'XRP': ('XRP', 'ripple', 'xrp-xrp'),
     'BTC': ('Bitcoin', 'bitcoin', 'btc-bitcoin'),
     'SOL': ('Solana', 'solana', 'sol-solana'),
     'TRX': ('TRON', 'tron', 'trx-tron'),
     'ETH': ('Ethereum', 'ethereum', 'eth-ethereum'),
     'BNB': ('BNB', 'binancecoin', 'bnb-binance-coin'),
 }
-NATIVE_ALIASES = {'BITCOIN':'BTC', 'SOLANA':'SOL', 'TRON':'TRX', 'ETHEREUM':'ETH'}
+NATIVE_ALIASES = {'RIPPLE':'XRP', 'BITCOIN':'BTC', 'SOLANA':'SOL', 'TRON':'TRX', 'ETHEREUM':'ETH'}
 
 
 class DataError(Exception):
@@ -316,6 +317,9 @@ class Scanner:
         self.chain = "solana"
         self.dex_lock = threading.RLock()
         self.gmgn_lock = threading.RLock()
+        self.native_lock = threading.Lock()
+        self.native_index = {}
+        self.native_refresh = 0
 
     def prune(self, max_age=3600, limit=1500):
         """Acota la caché en memoria: descarta entradas antiguas cuando crece demasiado."""
@@ -334,13 +338,51 @@ class Scanner:
                 break
             self.cache.pop(key, None)
 
-    def native_card(self, symbol):
-        name, gecko, paprika = NATIVE_COINS[symbol]
-        key = ('native', symbol)
+    def resolve_native(self, query):
+        symbol = NATIVE_ALIASES.get(query, query)
+        if symbol in NATIVE_COINS:
+            name, gecko, paprika = NATIVE_COINS[symbol]
+            chain = {'XRP': 'xrpl', 'BTC': 'bitcoin', 'SOL': 'solana', 'TRX': 'tron',
+                     'ETH': 'ethereum', 'BNB': 'bsc'}[symbol]
+            return symbol, name, gecko, paprika, chain
+
+        with self.native_lock:
+            if time.monotonic() >= self.native_refresh:
+                try:
+                    rows = self.transport('https://api.coinpaprika.com/v1/coins', timeout=4)
+                    index = {}
+                    for row in rows if isinstance(rows, list) else ():
+                        if not isinstance(row, dict) or row.get('type') != 'coin' or row.get('is_active') is not True:
+                            continue
+                        ticker, name, coin_id = (row.get(k) for k in ('symbol', 'name', 'id'))
+                        if not all(isinstance(v, str) and v for v in (ticker, name, coin_id)):
+                            continue
+                        if not re.fullmatch(r'[a-z0-9_-]+', coin_id):
+                            continue
+                        asset = (ticker.upper(), name, None, coin_id, name)
+                        for alias in {ticker.upper(), ''.join(name.upper().split())}:
+                            if alias in index and index[alias] != asset:
+                                index[alias] = False
+                            else:
+                                index[alias] = asset
+                    if not index:
+                        raise DataError('Catálogo de monedas vacío.')
+                    self.native_index = index
+                    self.native_refresh = time.monotonic() + 21600
+                except DataError:
+                    self.native_refresh = time.monotonic() + 60
+            return self.native_index.get(query)
+
+    def native_card(self, asset):
+        symbol, name, gecko, paprika, chain = asset
+        key = ('native', paprika)
         hit = self.cache.get(key)
         if hit and time.time() - hit[0] < 30:
             return hit[1]
+        logos = []
         try:
+            if not gecko:
+                raise DataError('Cotización vía CoinPaprika.')
             rows = self.transport('https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&ids=' + gecko, timeout=4)
             coin = next((c for c in rows if isinstance(c, dict) and c.get('id') == gecko
                          and str(c.get('symbol')).upper() == symbol), {}) if isinstance(rows, list) else {}
@@ -349,10 +391,12 @@ class Scanner:
                 raise DataError('Sin precio verificable.')
             cap, volume = coin.get('market_cap'), coin.get('total_volume')
             variation, ath = coin.get('price_change_percentage_24h'), coin.get('ath')
+            if image_url(coin.get('image')):
+                logos.append(coin['image'])
             source = 'CoinGecko'
         except DataError:
             coin = self.transport('https://api.coinpaprika.com/v1/tickers/' + paprika, timeout=4)
-            if not isinstance(coin, dict) or coin.get('id') != paprika or coin.get('symbol') != symbol:
+            if not isinstance(coin, dict) or coin.get('id') != paprika or str(coin.get('symbol')).upper() != symbol:
                 raise DataError('Cotización nativa sin verificar.')
             quotes = coin.get('quotes') or {}
             usd = quotes.get('USD') if isinstance(quotes, dict) else None
@@ -361,7 +405,7 @@ class Scanner:
             price, cap, volume = usd['price'], usd.get('market_cap'), usd.get('volume_24h')
             variation, ath = usd.get('percent_change_24h'), usd.get('ath_price')
             source = 'CoinPaprika'
-        lines = [f'<b>{name} (${symbol})</b> · Moneda nativa', '📊 <b>MERCADO</b>',
+        lines = [f'<b>{esc(name)} (${esc(symbol)})</b>', '📊 <b>MERCADO</b>',
                  'Precio actual: <b>' + fmt(price, money=True) + '</b>']
         for label, value, formatter in [('Capitalización',cap,lambda v: compact(v,True)),
                                         ('Volumen 24 h',volume,lambda v: compact(v,True)),
@@ -371,8 +415,10 @@ class Scanner:
                 lines.append(f'{label}: <b>{formatter(value)}</b>')
         lines.append(source + ' · Consulta: ' + stamp(time.time()))
         text = '\n'.join(lines)
-        self.cache[key] = (time.time(), text)
-        return text
+        logos.append(f'https://static.coinpaprika.com/coin/{paprika}/logo.png')
+        card = (text, logos)
+        self.cache[key] = (time.time(), card)
+        return card
 
     def search_ticker(self,ticker):
         ticker=ticker.lstrip('$').upper()
@@ -2524,14 +2570,17 @@ class Bot:
             if time.monotonic()-max(self.last_request.get(user,-100),self.last_request.get(('ticker',user),-100))<3:
                 return self.send(chat,'Espera unos segundos antes de la siguiente consulta.')
             arg = arg.upper()
-            symbol = NATIVE_ALIASES.get(arg[1:], arg[1:])
-            if symbol in NATIVE_COINS:
+            asset = self.scanner.resolve_native(arg[1:])
+            if asset is False:
+                return self.send(chat, 'Varias monedas comparten ese identificador. Envía el nombre completo con $ y sin espacios.')
+            if asset:
                 self.last_request[('ticker',user)] = time.monotonic()
+                symbol, name, _, _, chain = asset
                 try:
-                    native = self.scanner.native_card(symbol)
+                    native, logos = self.scanner.native_card(asset)
                 except DataError:
-                    native = f'La cotización de {NATIVE_COINS[symbol][0]} (${symbol}) no está disponible ahora. Inténtalo más tarde.'
-                return self.send(chat, native)
+                    return self.send(chat, f'La cotización de {esc(name)} (${esc(symbol)}) no está disponible ahora. Inténtalo más tarde.')
+                return self.send_card(chat, native, None, logos, project=(name, symbol, chain))
             try:matches=self.scanner.search_ticker(arg)
             except DataError as error:return self.send(chat,esc(str(error),200))
             if len(matches)==1:
