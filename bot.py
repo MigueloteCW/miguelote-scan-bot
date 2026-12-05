@@ -802,6 +802,40 @@ class Scanner:
         stamp=time.time();self.cache[key]=(stamp,pair,rows)
         return pair,rows,stamp
 
+    def raydium_market(self, mint):
+        root = 'https://api-v3.raydium.io'
+        params = urllib.parse.urlencode(dict(mint1=mint, poolType='all', poolSortField='liquidity',
+                                             sortType='desc', pageSize=5, page=1))
+        response = self.transport(root + '/pools/info/mint?' + params, timeout=4)
+        data = response.get('data') if isinstance(response, dict) and response.get('success') else None
+        pools = data.get('data') if isinstance(data, dict) else None
+        rows = []
+        for pool in pools if isinstance(pools, list) else ():
+            if not isinstance(pool, dict) or not valid_address(pool.get('id')):
+                continue
+            token = next((t for t in (pool.get('mintA'), pool.get('mintB'))
+                          if isinstance(t, dict) and t.get('address') == mint), None)
+            if not token:
+                continue
+            day = pool.get('day')
+            rows.append({'chainId': 'solana', 'dexId': 'Raydium', 'source': 'Raydium',
+                         'pairAddress': pool['id'], 'baseToken': {'address': mint, 'name': token.get('name'),
+                         'symbol': token.get('symbol')}, 'gmgn_info': {'logo': token.get('logoURI')},
+                         'liquidity': {'usd': number(pool.get('tvl'))},
+                         'volume': {'h24': number(day.get('volume')) if isinstance(day, dict) else None}})
+        if not rows:
+            raise DataError('Raydium no devolvió un par para este contrato.')
+        pair = max(rows, key=lambda row: row['liquidity']['usd'] or 0)
+        try:
+            response = self.transport(root + '/mint/price?mints=' + mint, timeout=3)
+            prices = response.get('data') if isinstance(response, dict) and response.get('success') else None
+            price = number(prices.get(mint)) if isinstance(prices, dict) else None
+            if price is not None and price > 0:
+                pair['priceUsd'] = price
+        except DataError:
+            pass
+        return pair, rows, time.time()
+
     def market(self, mint):
         try:
             return self.gmgn_market(mint)
@@ -822,6 +856,11 @@ class Scanner:
             return pair, rows, fetched
         except DataError as error:
             print(f'Mercado {self.chain} {mint}: GMGN=sin mercado confirmado | DexScreener={dex_error[:160]} | GeckoTerminal={str(error)[:160]}', flush=True)
+            if self.chain == 'solana' and valid_address(mint):
+                try:
+                    return self.raydium_market(mint)
+                except DataError as raydium_error:
+                    print(f'Raydium {mint}: {raydium_error}', flush=True)
             raise DataError('No se pudo obtener el mercado de este contrato en '+self.chain+'. Los proveedores no responden o no tienen cobertura. Reinténtalo más tarde.') from None
 
     def enrich_activity(self,mint,pair):
