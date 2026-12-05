@@ -339,6 +339,8 @@ class Scanner:
             self.cache.pop(key, None)
 
     def resolve_native(self, query):
+        if query in ('SHIB', 'SHIBA', 'SHIBAINU'):
+            return 'SHIB', 'Shiba Inu', 'shiba-inu', 'shib-shiba-inu', 'ethereum'
         symbol = NATIVE_ALIASES.get(query, query)
         if symbol in NATIVE_COINS:
             name, gecko, paprika = NATIVE_COINS[symbol]
@@ -2549,6 +2551,8 @@ class Bot:
                     return  # comando dirigido a otro bot del grupo
                 action = command[1:].lower()
                 arg = parts[1].strip() if len(parts) > 1 else ''
+                if action == 'scan' and re.fullmatch(r'\$?shiba\s+inu', arg, re.I):
+                    arg = '$SHIB'
             elif valid_contract(text) or network_contract(text):
                 action, arg = 'scan', text
             else:
