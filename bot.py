@@ -36,6 +36,17 @@ CHAIN_ALIASES = {'sol': 'solana', 'eth': 'ethereum', 'bnb': 'bsc', 'bnbchain': '
                  'arb': 'arbitrum', 'avax': 'avalanche', 'matic': 'polygon',
                  'poly': 'polygon', 'op': 'optimism'}
 
+# IDs identify native assets independently of symbols shared by unrelated tokens.
+NATIVE_COINS = {
+    'BTC': ('Bitcoin', 'bitcoin', 'btc-bitcoin'),
+    'SOL': ('Solana', 'solana', 'sol-solana'),
+    'TRX': ('TRON', 'tron', 'trx-tron'),
+    'ETH': ('Ethereum', 'ethereum', 'eth-ethereum'),
+    'BNB': ('BNB', 'binancecoin', 'bnb-binance-coin'),
+}
+NATIVE_ALIASES = {'BITCOIN':'BTC', 'SOLANA':'SOL', 'TRON':'TRX', 'ETHEREUM':'ETH'}
+
+
 class DataError(Exception):
     pass
 
@@ -322,6 +333,46 @@ class Scanner:
             if len(self.cache) <= limit:
                 break
             self.cache.pop(key, None)
+
+    def native_card(self, symbol):
+        name, gecko, paprika = NATIVE_COINS[symbol]
+        key = ('native', symbol)
+        hit = self.cache.get(key)
+        if hit and time.time() - hit[0] < 30:
+            return hit[1]
+        try:
+            rows = self.transport('https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&ids=' + gecko, timeout=4)
+            coin = next((c for c in rows if isinstance(c, dict) and c.get('id') == gecko
+                         and str(c.get('symbol')).upper() == symbol), {}) if isinstance(rows, list) else {}
+            price = coin.get('current_price')
+            if (number(price) or 0) <= 0:
+                raise DataError('Sin precio verificable.')
+            cap, volume = coin.get('market_cap'), coin.get('total_volume')
+            variation, ath = coin.get('price_change_percentage_24h'), coin.get('ath')
+            source = 'CoinGecko'
+        except DataError:
+            coin = self.transport('https://api.coinpaprika.com/v1/tickers/' + paprika, timeout=4)
+            if not isinstance(coin, dict) or coin.get('id') != paprika or coin.get('symbol') != symbol:
+                raise DataError('Cotización nativa sin verificar.')
+            quotes = coin.get('quotes') or {}
+            usd = quotes.get('USD') if isinstance(quotes, dict) else None
+            if not isinstance(usd, dict) or (number(usd.get('price')) or 0) <= 0:
+                raise DataError('Sin precio verificable.')
+            price, cap, volume = usd['price'], usd.get('market_cap'), usd.get('volume_24h')
+            variation, ath = usd.get('percent_change_24h'), usd.get('ath_price')
+            source = 'CoinPaprika'
+        lines = [f'<b>{name} (${symbol})</b> · Moneda nativa', '📊 <b>MERCADO</b>',
+                 'Precio actual: <b>' + fmt(price, money=True) + '</b>']
+        for label, value, formatter in [('Capitalización',cap,lambda v: compact(v,True)),
+                                        ('Volumen 24 h',volume,lambda v: compact(v,True)),
+                                        ('Cambio 24 h',variation,change),
+                                        ('Precio ATH',ath,lambda v: fmt(v,money=True))]:
+            if number(value) is not None:
+                lines.append(f'{label}: <b>{formatter(value)}</b>')
+        lines.append(source + ' · Consulta: ' + stamp(time.time()))
+        text = '\n'.join(lines)
+        self.cache[key] = (time.time(), text)
+        return text
 
     def search_ticker(self,ticker):
         ticker=ticker.lstrip('$').upper()
@@ -2462,14 +2513,25 @@ class Bot:
                     if not tickers:return
                     if len(set(t.upper() for t in tickers))>1:
                         return self.send(chat,'Envía un solo ticker por consulta, por ejemplo $CHOP.')
-                    arg='$'+tickers[0]
+                    arg='$'+tickers[0].upper()
                 action = 'scan'
         group = msg['chat'].get('type') in ('group', 'supergroup')
         origin = call_origin(msg) if (group and not callback and action == 'scan'
                                       and (valid_contract(arg) or network_contract(arg))) else None
+        if action=='scan' and not callback and text.startswith('/') and re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,19}',arg):
+            arg = '$' + arg.upper()
         if action=='scan' and re.fullmatch(r'\$[A-Za-z][A-Za-z0-9_]{0,19}',arg):
             if time.monotonic()-max(self.last_request.get(user,-100),self.last_request.get(('ticker',user),-100))<3:
                 return self.send(chat,'Espera unos segundos antes de la siguiente consulta.')
+            arg = arg.upper()
+            symbol = NATIVE_ALIASES.get(arg[1:], arg[1:])
+            if symbol in NATIVE_COINS:
+                self.last_request[('ticker',user)] = time.monotonic()
+                try:
+                    native = self.scanner.native_card(symbol)
+                except DataError:
+                    native = f'La cotización de {NATIVE_COINS[symbol][0]} (${symbol}) no está disponible ahora. Inténtalo más tarde.'
+                return self.send(chat, native)
             try:matches=self.scanner.search_ticker(arg)
             except DataError as error:return self.send(chat,esc(str(error),200))
             if len(matches)==1:
