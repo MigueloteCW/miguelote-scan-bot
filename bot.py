@@ -1534,7 +1534,7 @@ def keyboard(mint, pair, preference='dexscreener'):
         [{'text': '🔍 Escáner', 'callback_data': f'security:{mint}'}],
         [{'text': '🔄 Actualizar', 'callback_data': f'scan:{mint}'},
          {'text': 'ℹ Fuentes', 'callback_data': f'sources:{mint}'}],
-        [sentiment_button()],
+        [{'text': '📊 Actividad', 'callback_data': f'activity:{mint}'}, sentiment_button()],
     ]}
 
 
@@ -1964,7 +1964,19 @@ def activity_lines(pair):
     boosts=extra.get('boosts') if isinstance(extra.get('boosts'),dict) else {}
     active=number(boosts.get('active'))
     boost_text=compact(active) if active is not None and active>=0 and active.is_integer() else '—'
-    return section('⚡ <b>ACTIVIDAD DEL PAR</b>', [
+    changes = pair.get('priceChange') or {}
+    tx = (pair.get('txns') or {}).get('h24') or {}
+    details = [metric('5 minutos', change(changes.get('m5'))),
+               metric('1 hora', change(changes.get('h1')))]
+    buys, sells = compact(tx.get('buys')), compact(tx.get('sells'))
+    if buys != '—' and sells != '—':
+        details.append(metric('Compras / Ventas 24 h', f'{buys} / {sells}'))
+    else:
+        details.extend([metric('Compras 24 h', buys), metric('Ventas 24 h', sells)])
+    address = pair.get('pairAddress')
+    if valid_contract(address):
+        details.append(metric('Par', esc(address)))
+    return section('📊 <b>ACTIVIDAD DEL PAR</b>', details + [
         metric('Liquidez / MC', liquidity_ratio),
         metric('Volumen / liquidez 24 h', turnover),
         metric('Boosts DEX', boost_text),
@@ -2040,7 +2052,7 @@ def call_origin(msg):
         return {'author': ' '.join(author.split())[:48], 'posted': msg['date'], 'id': msg['message_id']}
 
 
-def call_lines(call):
+def call_lines(call, current_cap=None):
     if not call:
         return []
     author, posted, cap = call
@@ -2049,9 +2061,12 @@ def call_lines(call):
     elapsed = (f'hace {days} d {hours} h' if days else
                f'hace {hours} h {minutes % 60} min' if hours else
                f'hace {minutes} min' if minutes else 'ahora')
-    lines = [f'📣 <b>PRIMERA CALL</b> · {esc(author, 48)} · {elapsed}']
+    lines = [f'📣 <b>PRIMERA CALL DEL GRUPO</b> · {esc(author, 48)} · {elapsed}']
     if cap is not None:
-        lines.append('└ Capitalización en la call: <b>' + compact(cap, True) + '</b>')
+        value = compact(cap, True)
+        if cap > 0 and current_cap is not None and current_cap > 0:
+            value += ' → ' + compact(current_cap, True) + ' · ' + change((current_cap / cap - 1) * 100)
+        lines.append('└ Capitalización: <b>' + value + '</b>')
     return lines
 
 
@@ -2077,6 +2092,11 @@ def card(mint, pair, fetched, info=None):
         network.append(esc(pair['dexId'], 25))
     if age != '—':
         network.append('🌱 ' + age)
+    else:
+        created = number((pair.get('activity_extra') or {}).get('pairCreatedAt') or pair.get('pairCreatedAt'))
+        pool_age = age_text(created / 1000, fetched) if created else '—'
+        if pool_age != '—':
+            network.append('Par ' + pool_age)
     lines = [f'<b>{name} (${symbol})</b>', ' · '.join(network)]
     stats = [
         metric('Capitalización', compact(pair.get('marketCap'), True)),
@@ -2084,27 +2104,21 @@ def card(mint, pair, fetched, info=None):
     ]
     if ath is not None and ath > 0 and (current is None or current <= ath):
         circulating = number(info.get('circulating_supply'))
-        if circulating is not None and circulating >= 0:
-            stats.append(metric('Capitalización al ATH', '≈ ' + compact(ath * circulating, True)))
-        stats.append(metric('Precio ATH', fmt(ath, money=True)))
-        if current is not None:
-            stats.append(metric('Desde el ATH', change((current / ath - 1) * 100)))
+        if circulating is not None and circulating > 0:
+            peak = metric('Capitalización al ATH', '≈ ' + compact(ath * circulating, True))
+        else:
+            peak = metric('Precio ATH', fmt(ath, money=True))
+        if current is not None and current > 0:
+            peak += ' · <b>' + change((current / ath - 1) * 100) + '</b>'
+        stats.append(peak)
     stats.extend([
         metric('Supply total', supply_text),
         metric('Liquidez', compact((pair.get('liquidity') or {}).get('usd'), True)),
         metric('Volumen 24 h', compact((pair.get('volume') or {}).get('h24'), True)),
-        ' · '.join(filter(None, [metric('5 min', change(changes.get('m5'))),
-                                metric('1 hora', change(changes.get('h1')))])),
-        metric('24 horas', change(changes.get('h24'))),
+        metric('Cambio 24 h', change(changes.get('h24'))),
     ])
-    buys, sells = compact(tx.get('buys')), compact(tx.get('sells'))
-    if buys != '—' and sells != '—':
-        stats.append(metric('Compras / Ventas 24 h', f'{buys} / {sells}'))
-    else:
-        stats.extend([metric('Compras 24 h', buys), metric('Ventas 24 h', sells)])
     stats.append(metric('Holders', compact(info.get('holder_count'))))
     lines += section('📊 <b>TOKEN STATS</b>', stats, branches=True)
-    lines += activity_lines(pair)
     distribution = [metric('Top 10', ratio(stat.get('top_10_holder_rate'))),
                     metric('Mayor holder', ratio(pair.get('largest_holder')))]
     for key in ('sniper_text', 'bundler_text'):
@@ -2115,21 +2129,22 @@ def card(mint, pair, fetched, info=None):
                 label = label.replace('Snipers', '🎯 Snipers actuales', 1)
             distribution.append(bold_metric(label))
     distribution.extend([metric('Equipo', ratio(stat.get('dev_team_hold_rate'))),
-                         metric('Par', short(pair.get('pairAddress'))),
-                         metric('DEV', short(dev.get('creator_address')))])
+                         metric('Creador', short(dev.get('creator_address')))])
     sale = pair.get('dev_sell_text')
     if sale and sale != '⚪ Sin verificar':
         distribution.append(metric('Ventas del DEV', sale))
-    lines += section('👥 <b>DISTRIBUCIÓN Y DEV</b>', distribution, branches=True)
+    block = section('👥 <b>DISTRIBUCIÓN Y DEV</b>', distribution, branches=True)
+    if block:
+        lines += ['\n' + block[0], *block[1:]]
     paid = pair.get('dex_paid')
     if isinstance(paid, bool):
         lines.append(metric('🦉 DEX pagado', '🟢 Sí' if paid else '🔴 No'))
+    links = project_links(info, pair)
+    if links: lines.append('🌐 <b>REDES SOCIALES</b> · ' + ' · '.join(links))
     summary = aser_summary(pair.get('aser_signals'))
     if summary:
         lines.append(summary)
-    links = project_links(info, pair)
-    if links: lines += ['🌐 <b>REDES SOCIALES</b>', ' · '.join(links)]
-    lines += call_lines(pair.get('first_call'))
+    lines += call_lines(pair.get('first_call'), number(pair.get('marketCap')))
     lines += [f'📝 <b>CA</b> <code>{mint}</code>','<i>🔄 <b>ÚLTIMA CONSULTA</b>: <b>'+datetime.fromtimestamp(fetched,timezone.utc).strftime('%d/%m/%Y %H:%M:%S UTC')+'</b></i>']
     return '\n'.join(line for line in lines if line)
 
@@ -2666,7 +2681,7 @@ class Bot:
                 self.scanner.store.preference(user, arg)
                 return self.send(chat, 'Preferencia guardada para tus próximas consultas.')
             return
-        if action not in ('scan', 'ath', 'holders', 'snipers', 'sources', 'security', 'srefresh', 'aser', 'investigar'):
+        if action not in ('scan', 'activity', 'ath', 'holders', 'snipers', 'sources', 'security', 'srefresh', 'aser', 'investigar'):
             # Solo en privado se responde a comandos desconocidos; en grupos pueden ser de otros bots.
             if not callback and msg['chat'].get('type') == 'private':
                 return self.send(chat, HELP)
@@ -2786,6 +2801,10 @@ class Bot:
                 if action=='srefresh':
                     return self.edit_card(msg,report,markup)
                 return self.send(chat,report,markup)
+            if action == 'activity':
+                pair, _, fetched = self.scanner.market(arg)
+                details = activity_lines(pair)
+                return self.send(chat, '\n'.join(details + [stamp(fetched)]) if details else 'Sin datos de actividad para este par.')
             if action == 'sources':
                 pair, _, fetched = self.scanner.market(arg)
                 return self.send(chat, sources_text(pair, fetched))
