@@ -1923,7 +1923,9 @@ def project_urls(info, pair):
 
 def project_links(info, pair):
     links = project_urls(info, pair)
-    return [safe_link(label, links[label]) for label in ('Web', *SOCIAL_DOMAINS) if label in links]
+    order = ('Web', 'X', 'TG', *(label for label in SOCIAL_DOMAINS if label not in ('X', 'TG')))
+    return [safe_link('Telegram' if label == 'TG' else label, links[label])
+            for label in order if label in links]
 
 
 def age_text(timestamp, now):
@@ -2105,11 +2107,12 @@ def card(mint, pair, fetched, info=None):
     if ath is not None and ath > 0 and (current is None or current <= ath):
         circulating = number(info.get('circulating_supply'))
         if circulating is not None and circulating > 0:
-            peak = metric('Capitalización al ATH', '≈ ' + compact(ath * circulating, True))
+            peak = metric('MC al ATH', '≈ ' + compact(ath * circulating, True))
         else:
             peak = metric('Precio ATH', fmt(ath, money=True))
         if current is not None and current > 0:
-            peak += ' · <b>' + change((current / ath - 1) * 100) + '</b>'
+            distance = change((current / ath - 1) * 100).removeprefix('🔴 ').replace('-', '−', 1)
+            peak += ' · <b>' + distance + '</b>'
         stats.append(peak)
     stats.extend([
         metric('Supply total', supply_text),
@@ -2130,9 +2133,9 @@ def card(mint, pair, fetched, info=None):
             distribution.append(bold_metric(label))
     distribution.extend([metric('Equipo', ratio(stat.get('dev_team_hold_rate'))),
                          metric('Creador', short(dev.get('creator_address')))])
-    sale = pair.get('dev_sell_text')
-    if sale and sale != '⚪ Sin verificar':
-        distribution.append(metric('Ventas del DEV', sale))
+    sale = {'🔴 Sí': '🔴 Sí', '🟢 No detectado': '🟢 No se detectaron ventas'}.get(
+        pair.get('dev_sell_text'), '⚪ Sin verificar')
+    distribution.append(metric('Ventas del DEV', sale))
     block = section('👥 <b>DISTRIBUCIÓN Y DEV</b>', distribution, branches=True)
     if block:
         lines += ['\n' + block[0], *block[1:]]
@@ -2140,7 +2143,7 @@ def card(mint, pair, fetched, info=None):
     if isinstance(paid, bool):
         lines.append(metric('🦉 DEX pagado', '🟢 Sí' if paid else '🔴 No'))
     links = project_links(info, pair)
-    if links: lines.append('🌐 <b>REDES SOCIALES</b> · ' + ' · '.join(links))
+    lines.append('🌐 <b>REDES SOCIALES</b> · ' + (' · '.join(links) if links else 'Sin enlaces detectados'))
     summary = aser_summary(pair.get('aser_signals'))
     if summary:
         lines.append(summary)
