@@ -873,6 +873,14 @@ class Scanner:
             if matches:
                 row=matches[0]
                 result['activity_extra']={k:row.get(k) for k in ('txns','boosts','pairCreatedAt','info')}
+                for key in ('marketCap', 'fdv'):
+                    if (number(result.get(key)) or 0) <= 0 and (number(row.get(key)) or 0) > 0:
+                        result[key] = row[key]
+                changes = dict(result.get('priceChange') or {})
+                for window, value in (row.get('priceChange') or {}).items():
+                    if number(changes.get(window)) is None and number(value) is not None:
+                        changes[window] = value
+                result['priceChange'] = changes
         except DataError:
             pass
         links = project_urls(pair.get('gmgn_info') or {}, result)
@@ -1206,6 +1214,8 @@ class Scanner:
                 enriched['dev'] = dev
             result['gmgn_info'] = enriched
             metadata = report.get('fileMeta') or {}
+            if isinstance(metadata, dict):
+                result['project_metadata'] = metadata
             url = token_image_url(metadata.get('image')) if isinstance(metadata, dict) else None
             if url and url not in logos:
                 logos = [*logos, url]
@@ -1918,6 +1928,11 @@ def project_urls(info, pair):
                 for row in rows:
                     if isinstance(row, dict):
                         add(row.get('url'), website=key == 'websites')
+    metadata = pair.get('project_metadata') or {}
+    for fields in (metadata, metadata.get('extensions')):
+        if isinstance(fields, dict):
+            for key in ('website', 'external_url', 'twitter', 'telegram', 'discord', 'reddit', 'whatsapp'):
+                add(fields.get(key), website=key in ('website', 'external_url'))
     add(pair.get('website_discord'))
     return links
 
@@ -2101,8 +2116,16 @@ def card(mint, pair, fetched, info=None):
         if pool_age != '—':
             network.append('Par ' + pool_age)
     lines = [f'<b>{name} (${symbol})</b>', ' · '.join(network)]
+    cap = number(pair.get('marketCap'))
+    valuation = metric('Capitalización', compact(cap, True)) if cap and cap > 0 else ''
+    if not valuation:
+        fdv = number(pair.get('fdv'))
+        if not fdv and current and current > 0 and supply and supply > 0:
+            fdv = current * supply
+        if fdv and fdv > 0:
+            valuation = metric('Valoración diluida (FDV)', '≈ ' + compact(fdv, True))
     stats = [
-        metric('Capitalización', compact(pair.get('marketCap'), True)) or 'Capitalización: <b>Sin dato</b>',
+        valuation,
         metric('Precio actual', fmt(current, money=True)),
     ]
     if ath is not None and ath > 0 and (current is None or current <= ath):
@@ -2135,16 +2158,17 @@ def card(mint, pair, fetched, info=None):
     distribution.extend([metric('Equipo', ratio(stat.get('dev_team_hold_rate'))),
                          metric('Creador', short(dev.get('creator_address')))])
     sale = {'🔴 Sí': '🔴 Sí', '🟢 No detectado': '🟢 No se detectaron ventas'}.get(
-        pair.get('dev_sell_text'), '⚪ Sin verificar')
+        pair.get('dev_sell_text'))
     distribution.append(metric('Ventas del DEV', sale))
     block = section('👥 <b>DISTRIBUCIÓN Y DEV</b>', distribution, branches=True)
     if block:
-        lines += ['\n' + block[0], *block[1:]]
+        lines += block
     paid = pair.get('dex_paid')
     if isinstance(paid, bool):
         lines.append(metric('🦉 DEX pagado', '🟢 Sí' if paid else '🔴 No'))
     links = project_links(info, pair)
-    lines.append('🌐 <b>REDES SOCIALES</b> · ' + (' · '.join(links) if links else 'Sin enlaces detectados'))
+    if links:
+        lines.append('🌐 <b>REDES SOCIALES</b> · ' + ' · '.join(links))
     summary = aser_summary(pair.get('aser_signals'))
     if summary:
         lines.append(summary)
@@ -2754,21 +2778,25 @@ class Bot:
         try:
             if action == 'scan':
                 pair, _, fetched = (self.scanner.refresh_market(arg) if refreshing or claimed else self.scanner.market(arg))
+                pair, logos = self.scanner.card_inputs(arg, pair, refreshing)
                 if claimed:
                     cap = number(pair.get('marketCap'))
                     if cap is not None and cap > 0 and abs(fetched - origin['posted']) <= 60:
                         self.scanner.store.set_call_cap(call_key, origin['id'], cap)
-                pair, logos = self.scanner.card_inputs(arg, pair, refreshing)
                 info = pair.get('gmgn_info') or {}
                 current=comparison_snapshot(arg,pair,fetched,info)
                 self._delivery_snapshot = {'chat': chat, 'value': current,
                                            'message_id': msg.get('message_id') if refreshing else None}
+                previous = self.scanner.store.card_snapshot(chat, msg['message_id']) if refreshing else None
                 if group:
-                    pair = dict(pair, first_call=self.scanner.store.first_call(call_key))
+                    first_call = self.scanner.store.first_call(call_key)
+                    if not first_call and previous and previous.get('mint') == arg and previous.get('chain') == chain:
+                        first_call = previous.get('first_call')
+                    current['first_call'] = first_call
+                    pair = dict(pair, first_call=first_call)
                 text=card(arg,pair,fetched,info)
                 markup=self.network_keyboard(chat,arg,pair,user)
                 if refreshing:
-                    previous=self.scanner.store.card_snapshot(chat,msg['message_id'])
                     delta = comparison_text(previous,current)
                     if delta:
                         text += '\n' + delta
