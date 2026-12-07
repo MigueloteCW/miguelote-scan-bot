@@ -144,7 +144,7 @@ def fmt(value, money=False, ratio=False):
     if ratio:
         return f'{n * 100:.2f}%'
     if money:
-        return '$' + (f'{n:,.2f}' if abs(n) >= 1 else (format(Decimal(str(n)), 'f').rstrip('0').rstrip('.') if n else '0'))
+        return '$' + (f'{n:,.2f}' if abs(n) >= 1 else (format(Decimal(format(n, '.6g')), 'f').rstrip('0').rstrip('.') if n else '0'))
     return f'{n:,.8f}'.rstrip('0').rstrip('.')
 
 
@@ -1534,7 +1534,8 @@ def keyboard(mint, pair, preference='dexscreener'):
         [{'text': '🔍 Escáner', 'callback_data': f'security:{mint}'}],
         [{'text': '🔄 Actualizar', 'callback_data': f'scan:{mint}'},
          {'text': 'ℹ Fuentes', 'callback_data': f'sources:{mint}'}],
-        [{'text': '📊 Actividad', 'callback_data': f'activity:{mint}'}, sentiment_button()],
+        [{'text': '📊 Actividad', 'callback_data': f'activity:{mint}'}],
+        [sentiment_button()],
     ]}
 
 
@@ -1923,7 +1924,9 @@ def project_urls(info, pair):
 
 def project_links(info, pair):
     links = project_urls(info, pair)
-    return [safe_link(label, links[label]) for label in ('Web', *SOCIAL_DOMAINS) if label in links]
+    order = ('Web', 'X', 'TG', *(label for label in SOCIAL_DOMAINS if label not in ('X', 'TG')))
+    return [safe_link('Telegram' if label == 'TG' else label, links[label])
+            for label in order if label in links]
 
 
 def age_text(timestamp, now):
@@ -2099,17 +2102,18 @@ def card(mint, pair, fetched, info=None):
             network.append('Par ' + pool_age)
     lines = [f'<b>{name} (${symbol})</b>', ' · '.join(network)]
     stats = [
-        metric('Capitalización', compact(pair.get('marketCap'), True)),
+        metric('Capitalización', compact(pair.get('marketCap'), True)) or 'Capitalización: <b>Sin dato</b>',
         metric('Precio actual', fmt(current, money=True)),
     ]
     if ath is not None and ath > 0 and (current is None or current <= ath):
         circulating = number(info.get('circulating_supply'))
         if circulating is not None and circulating > 0:
-            peak = metric('Capitalización al ATH', '≈ ' + compact(ath * circulating, True))
+            peak = metric('MC al ATH', '≈ ' + compact(ath * circulating, True))
         else:
             peak = metric('Precio ATH', fmt(ath, money=True))
         if current is not None and current > 0:
-            peak += ' · <b>' + change((current / ath - 1) * 100) + '</b>'
+            distance = change((current / ath - 1) * 100).removeprefix('🔴 ').replace('-', '−', 1)
+            peak += ' · <b>' + distance + '</b>'
         stats.append(peak)
     stats.extend([
         metric('Supply total', supply_text),
@@ -2130,9 +2134,9 @@ def card(mint, pair, fetched, info=None):
             distribution.append(bold_metric(label))
     distribution.extend([metric('Equipo', ratio(stat.get('dev_team_hold_rate'))),
                          metric('Creador', short(dev.get('creator_address')))])
-    sale = pair.get('dev_sell_text')
-    if sale and sale != '⚪ Sin verificar':
-        distribution.append(metric('Ventas del DEV', sale))
+    sale = {'🔴 Sí': '🔴 Sí', '🟢 No detectado': '🟢 No se detectaron ventas'}.get(
+        pair.get('dev_sell_text'), '⚪ Sin verificar')
+    distribution.append(metric('Ventas del DEV', sale))
     block = section('👥 <b>DISTRIBUCIÓN Y DEV</b>', distribution, branches=True)
     if block:
         lines += ['\n' + block[0], *block[1:]]
@@ -2140,7 +2144,7 @@ def card(mint, pair, fetched, info=None):
     if isinstance(paid, bool):
         lines.append(metric('🦉 DEX pagado', '🟢 Sí' if paid else '🔴 No'))
     links = project_links(info, pair)
-    if links: lines.append('🌐 <b>REDES SOCIALES</b> · ' + ' · '.join(links))
+    lines.append('🌐 <b>REDES SOCIALES</b> · ' + (' · '.join(links) if links else 'Sin enlaces detectados'))
     summary = aser_summary(pair.get('aser_signals'))
     if summary:
         lines.append(summary)
@@ -2443,11 +2447,13 @@ class Bot:
                     verb=button['callback_data'].split(':')[0]
                     direct='refresh:'+chain+':'+mint
                     button['callback_data']=direct if verb=='scan' and len(direct.encode())<=64 else verb+':'+data
+        base = markup['inline_keyboard']
+        scanner, refresh, activity, sentiment = base[4:]
         if chain=='solana':
-            label='📡 ASER'
-            markup['inline_keyboard'][4].append({'text':'🕵️ Investigar','callback_data':'investigar:'+mint})
-            markup['inline_keyboard'].insert(5,[{'text':label,'callback_data':'aser:'+data}])
-            return markup
+            investigation = {'text':'🕵️ Investigar','callback_data':'investigar:'+mint}
+            aser = {'text':'📡 ASER','callback_data':'aser:'+data}
+            return {'inline_keyboard': base[:4] + [
+                scanner + [investigation], [aser] + activity, refresh, sentiment]}
         q=urllib.parse.quote
         pool=pair.get('pairAddress')
         charts=[{'text':'DexScreener','url':f'https://dexscreener.com/{chain}/{q(pool or mint,safe="")}'}]
@@ -2474,7 +2480,7 @@ class Bot:
             providers.append({'text':name, 'url':f'https://{host}/token/{q(mint, safe="")}'})
         if providers:
             rows.append(providers)
-        rows+=markup['inline_keyboard'][4:]
+        rows.extend([scanner + activity, refresh, sentiment])
         return {'inline_keyboard':rows}
 
     def settings(self, chat):
