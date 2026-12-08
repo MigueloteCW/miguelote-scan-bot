@@ -1602,7 +1602,7 @@ def keyboard(mint, pool, chain='solana', ref=None):
     if chain in maps:
         url = (f'https://app.bubblemaps.io/sol/token/{mint}' if chain == 'solana' else
                'https://v2.bubblemaps.io/map?' + urllib.parse.urlencode({'chain':maps[chain], 'address':mint}))
-        links.append({'text':'Mapa de burbujas 🫧', 'url':url})
+        links.append({'text':'Mapa 🫧', 'url':url})
     if links:
         rows.append(links)
     if chain == 'solana':
@@ -2014,6 +2014,25 @@ def age_text(timestamp, now):
 def caption_length(text):
     """Longitud visible del texto en unidades UTF-16 (límite del pie de foto de Telegram)."""
     return len(html.unescape(re.sub(r'<[^>]+>','',text)).encode('utf-16-le'))//2
+
+
+def card_preview(url):
+    return {'url':url, 'prefer_large_media':True, 'show_above_text':True}
+
+
+def photo_caption(text):
+    if caption_length(text) <= CAPTION_LIMIT:
+        return text
+    labels = {'Capitalización al ATH':'MC al ATH', 'Capitalización en la call':'MC en la call',
+              'Capitalización':'MC', 'Precio actual':'Precio', 'Supply total':'Supply',
+              'Compras / Ventas 24 h':'C / V 24 h', 'Volumen / liquidez 24 h':'Vol / Liq 24 h',
+              'Liquidez / MC':'Liq / MC', 'Snipers actuales':'Snipers'}
+    for label, short in labels.items():
+        text = text.replace(label + ': <b>', short + ': <b>')
+    if caption_length(text) <= CAPTION_LIMIT:
+        return text
+    text = re.sub(r'^[├└] ', '', text, flags=re.M)
+    return text if caption_length(text) <= CAPTION_LIMIT else None
 
 
 def metric(label, value):
@@ -2432,69 +2451,56 @@ class Bot:
     def send_card(self, chat, text, markup, logo, fallback=None, last_resort=None, attempted=None, project=None):
         attempted = set() if attempted is None else attempted
         logos = logo if isinstance(logo, list) else [logo]
-        if self.scanner and hasattr(self.scanner,'rank_images'):
-            logos,sharp=self.scanner.rank_images(logos)
+        if self.scanner and hasattr(self.scanner, 'rank_images'):
+            logos, sharp = self.scanner.rank_images(logos)
             if not sharp and fallback:
-                logos,_=self.scanner.rank_images(logos+fallback())
-                fallback=None
-        fits = not project and caption_length(text) <= CAPTION_LIMIT
-        sent_photo = limited = False
-        for logo in logos:
-            if not isinstance(logo,str) or not logo.startswith('https://') or len(logo)>=2048:
+                logos, _ = self.scanner.rank_images(logos + fallback())
+                fallback = None
+        caption = photo_caption(text)
+        for url in logos:
+            if not image_url(url) or url in attempted:
                 continue
-            if logo in attempted:
-                continue
-            attempted.add(logo)
-            payload = {'chat_id': chat, 'photo': logo}
-            if fits:
-                payload.update(caption=text, parse_mode='HTML')
-                if markup:
-                    payload['reply_markup'] = markup
+            attempted.add(url)
+            payload = {'chat_id':chat, 'parse_mode':'HTML'}
+            if markup:
+                payload['reply_markup'] = markup
             try:
+                if caption is None:
+                    payload.update(text=text, link_preview_options=card_preview(url))
+                    return self.api('sendMessage', payload)
+                payload.update(photo=url, caption=caption)
                 try:
-                    result = self.api('sendPhoto', payload)
+                    return self.api('sendPhoto', payload)
                 except TelegramRequestError as error:
                     if error.status != 400:
                         raise
-                    result = self.api('sendPhoto', dict(payload, _upload_photo=True))
-            except DeliveryRetryError as error:
-                if not fits:
-                    message = {'chat_id': chat, 'text': text, 'parse_mode': 'HTML',
-                               'link_preview_options': {'is_disabled': True}}
-                    if markup:
-                        message['reply_markup'] = markup
-                    error.steps.append({'method': 'sendMessage', 'payload': message})
-                raise
-            except RateLimitError:
+                    return self.api('sendPhoto', dict(payload, _upload_photo=True))
+            except (DeliveryRetryError, RateLimitError):
                 raise
             except TelegramRequestError as error:
-                if error.status == 400:
-                    continue  # rejected image: try a reserve URL
-                raise  # unknown delivery outcome or permission error: never send another photo
+                if error.status != 400:
+                    raise
             except DataError:
                 continue
-            if fits:
-                return result
-            sent_photo = True
-            break
-        if not sent_photo and fallback and not limited:
-            return self.send_card(chat,text,markup,fallback(), last_resort=last_resort, attempted=attempted, project=project)
-        if not sent_photo and last_resort:
-            return self.send_card(chat,text,markup,last_resort(), attempted=attempted, project=project)
-        if not sent_photo:
-            print(f'Foto ausente: {len(attempted)} URL candidatas agotadas.', flush=True)
-        return self.send(chat, text, markup)
+        if fallback:
+            return self.send_card(chat,text,markup,fallback(),last_resort=last_resort,attempted=attempted)
+        if last_resort:
+            return self.send_card(chat,text,markup,last_resort(),attempted=attempted)
+        return self.send(chat,text,markup)
 
     def edit_card(self,msg,text,markup):
         payload={'chat_id':msg['chat']['id'],'message_id':msg['message_id'],
                  'parse_mode':'HTML','reply_markup':markup}
         if msg.get('photo'):
-            # Keep the existing image. Never post a replacement card after an edit failure.
-            if caption_length(text)>CAPTION_LIMIT:
-                raise DataError('La ficha actualizada supera el espacio de esta foto. Se conserva la anterior.')
-            payload['caption']=text
+            caption = photo_caption(text)
+            if caption is None:
+                raise DataError('Esta actualización supera el límite del pie de foto. Envía el CA para recibir la ficha completa.')
+            payload['caption']=caption
             return self.api('editMessageCaption',payload)
-        payload.update(text=text,link_preview_options={'is_disabled':True})
+        preview = msg.get('link_preview_options') or {}
+        url = preview.get('url')
+        options = card_preview(url) if preview.get('show_above_text') and image_url(url) else {'is_disabled':True}
+        payload.update(text=text,link_preview_options=options)
         return self.api('editMessageText',payload)
 
     def callback_notice(self, callback, text=None, alert=True):
