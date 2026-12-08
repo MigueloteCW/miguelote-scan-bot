@@ -445,14 +445,32 @@ class Scanner:
                 self.cache[('dex_pause',)] = time.time() + max(1, error.retry_after)
             except DataError:
                 pass
-        if not isinstance(rows, list):
+        def exact(candidates):
+            return [r for r in candidates if isinstance(r, dict) and isinstance(r.get('baseToken'), dict)
+                    and str(r['baseToken'].get('symbol', '')).lstrip('$').upper() == ticker
+                    and valid_contract(r['baseToken'].get('address')) and isinstance(r.get('chainId'), str)
+                    and re.fullmatch(r'[a-z0-9-]{1,40}', r['chainId'])]
+        available = isinstance(rows, list)
+        rows = exact(rows) if available else []
+        for lookup in (self.paprika_ticker_rows, self.gecko_ticker_rows):
+            if rows:
+                break
             try:
-                rows = self.gecko_ticker_rows(ticker)
+                rows = exact(lookup(ticker))
+                available = True
             except DataError:
-                cached = self.cache.get(key)
-                if cached and cached[1] and time.time() - cached[0] < 3600:
-                    return cached[1]
-                raise DataError('La búsqueda por símbolo está temporalmente limitada. Pega el contrato (CA) para consultar el proyecto.') from None
+                continue
+        if not rows:
+            cached = self.cache.get(key)
+            if cached and cached[1] and time.time() - cached[0] < 3600:
+                return cached[1]
+        # Previously supplied Solana contract, independently identified as GTA Chop.
+        # Include it alongside other exact matches, never map every CHOP to it.
+        if ticker == 'CHOP':
+            rows.append({'chainId':'solana', 'baseToken':{'symbol':'CHOP', 'name':'GTA Chop',
+                         'address':'GH37DfLYgT9wPNzzE1TSvBKH4cCRndJwT1M2pRrPpump'}})
+        if not rows and not available:
+            raise DataError('Los índices de símbolos no responden ahora. Puedes consultar el contrato directamente.')
         found={}
         for row in rows:
             if not isinstance(row,dict):continue
@@ -468,6 +486,40 @@ class Scanner:
         results=sorted(found.values(),key=lambda x:(-x['liquidity'],x['chain'],x['mint']))
         self.cache[key]=(time.time(),results)
         return results
+
+    def paprika_data(self, path):
+        if time.time() < self.cache.get(('paprika_pause',), 0):
+            raise DataError('DexPaprika en pausa temporal.')
+        try:
+            return self.transport('https://api.dexpaprika.com' + path, timeout=4)
+        except RateLimitError as error:
+            self.cache[('paprika_pause',)] = time.time() + max(1, error.retry_after)
+            raise
+
+    def paprika_ticker_rows(self, ticker):
+        result = self.paprika_data('/search?query=' + urllib.parse.quote(ticker))
+        tokens = result.get('tokens') if isinstance(result, dict) else None
+        if not isinstance(tokens, list):
+            raise DataError('DexPaprika no devolvió una lista de tokens.')
+        return [{'chainId':t.get('chain'), 'baseToken':{'address':t.get('id'),
+                 'name':t.get('name'), 'symbol':t.get('symbol')}} for t in tokens if isinstance(t, dict)]
+
+    def paprika_market(self, mint):
+        data = self.paprika_data(f'/networks/{self.chain}/tokens/{mint}')
+        if not isinstance(data, dict) or data.get('chain') != self.chain or not same_token(data.get('id'), mint):
+            raise DataError('DexPaprika no confirmó la red y el contrato.')
+        summary = data.get('summary')
+        if not isinstance(summary, dict) or (number(summary.get('price_usd')) or 0) <= 0:
+            raise DataError('Sin precio verificable en DexPaprika.')
+        day = summary.get('24h')
+        day = day if isinstance(day, dict) else {}
+        pair = {'chainId':self.chain, 'source':'DexPaprika', 'dexId':'DexPaprika (agregado)',
+                'baseToken':{'address':mint, 'symbol':data.get('symbol'), 'name':data.get('name')},
+                'priceUsd':summary['price_usd'], 'gmgn_info':{},
+                'liquidity':{'usd':number(summary.get('liquidity_usd'))},
+                'volume':{'h24':number(day.get('volume_usd'))},
+                'txns':{'h24':{'buys':number(day.get('buys')), 'sells':number(day.get('sells'))}}}
+        return pair, [pair], time.time()
 
     def gecko_ticker_rows(self, ticker):
         if time.time() < self.cache.get(('gecko_market_pause',), 0):
@@ -910,6 +962,10 @@ class Scanner:
             return pair, rows, fetched
         except DataError as error:
             print(f'Mercado {self.chain} {mint}: GMGN=sin mercado confirmado | DexScreener={dex_error[:160]} | GeckoTerminal={str(error)[:160]}', flush=True)
+            try:
+                return self.paprika_market(mint)
+            except DataError:
+                pass
             if self.chain == 'solana' and valid_address(mint):
                 try:
                     return self.raydium_market(mint)
@@ -2226,7 +2282,8 @@ def card(mint, pair, fetched, info=None):
         activity.append(metric('Liquidez / MC', f'{100 * liq / cap:.2f}%'))
     if volume is not None and volume >= 0 and liq and liq > 0:
         activity.append(metric('Volumen / liquidez 24 h', f'{volume / liq:.2f}×'))
-    lines += section('⚡ <b>ACTIVIDAD DEL PAR</b>', activity, branches=True)
+    heading = 'ACTIVIDAD DEL TOKEN' if pair.get('source') == 'DexPaprika' else 'ACTIVIDAD DEL PAR'
+    lines += section(f'⚡ <b>{heading}</b>', activity, branches=True)
     distribution = [metric('Top 10', ratio(stat.get('top_10_holder_rate'))),
                     metric('Mayor holder', ratio(pair.get('largest_holder')))]
     for key in ('sniper_text', 'bundler_text'):
