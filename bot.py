@@ -219,6 +219,9 @@ class Store:
             self.db.execute("""CREATE TABLE IF NOT EXISTS first_calls (
                 chat INTEGER, chain TEXT, mint TEXT, posted INTEGER, message_id INTEGER,
                 author TEXT NOT NULL, market_cap REAL, PRIMARY KEY(chat, chain, mint))""")
+            self.db.execute("""CREATE TABLE IF NOT EXISTS last_calls (
+                chat INTEGER, chain TEXT, mint TEXT, posted INTEGER, message_id INTEGER,
+                author TEXT NOT NULL, market_cap REAL, PRIMARY KEY(chat, chain, mint))""")
             self.db.execute('CREATE TABLE IF NOT EXISTS preferences (user INTEGER PRIMARY KEY, provider TEXT)')
             self.db.execute('CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT)')
             if 'updated' not in {row[1] for row in self.db.execute('PRAGMA table_info(state)')}:
@@ -270,23 +273,23 @@ class Store:
     def claim_call(self, key, origin):
         with self.lock, self.db:
             cursor = self.db.execute("""
-                INSERT INTO first_calls(chat,chain,mint,posted,message_id,author)
+                INSERT INTO last_calls(chat,chain,mint,posted,message_id,author)
                 VALUES(?,?,?,?,?,?) ON CONFLICT(chat,chain,mint) DO UPDATE SET
                 posted=excluded.posted, message_id=excluded.message_id, author=excluded.author,
                 market_cap=NULL WHERE (excluded.posted,excluded.message_id)
-                < (first_calls.posted,first_calls.message_id)
+                > (last_calls.posted,last_calls.message_id)
             """, (*key, origin['posted'], origin['id'], origin['author']))
             return cursor.rowcount == 1
 
     def set_call_cap(self, key, message_id, cap):
         with self.lock, self.db:
-            self.db.execute("""UPDATE first_calls SET market_cap=?
+            self.db.execute("""UPDATE last_calls SET market_cap=?
                 WHERE chat=? AND chain=? AND mint=? AND message_id=? AND market_cap IS NULL""",
                 (cap, *key, message_id))
 
-    def first_call(self, key):
+    def last_call(self, key):
         with self.lock:
-            return self.db.execute("""SELECT author,posted,market_cap FROM first_calls
+            return self.db.execute("""SELECT author,posted,market_cap FROM last_calls
                 WHERE chat=? AND chain=? AND mint=?""", key).fetchone()
 
     def preference(self, user, provider=None):
@@ -305,6 +308,12 @@ class Store:
             self.put('offset', str(value))
         value = self.get('offset')
         return int(value) if value else 0
+
+
+GECKO_NETWORKS = {'solana':'solana','ethereum':'eth','bsc':'bsc','base':'base',
+                  'arbitrum':'arbitrum','polygon':'polygon_pos','avalanche':'avax',
+                  'optimism':'optimism','fantom':'ftm','ton':'ton','sui':'sui',
+                  'tron':'tron','hyperevm':'hyperevm'}
 
 
 class Scanner:
@@ -427,9 +436,23 @@ class Scanner:
         if not re.fullmatch(r'[A-Z][A-Z0-9_]{0,19}',ticker):raise DataError('Ticker no válido.')
         key=('ticker',ticker)
         if key in self.cache and time.time()-self.cache[key][0]<30:return self.cache[key][1]
-        data=self.transport('https://api.dexscreener.com/latest/dex/search?q='+urllib.parse.quote(ticker,safe=''))
-        rows=data.get('pairs') if isinstance(data,dict) else None
-        if not isinstance(rows,list):raise DataError('No se pudo buscar el ticker. Prueba con el contrato.')
+        rows = None
+        if time.time() >= self.cache.get(('dex_pause',), 0):
+            try:
+                data = self.transport('https://api.dexscreener.com/latest/dex/search?q=' + ticker, timeout=4)
+                rows = data.get('pairs') if isinstance(data, dict) else None
+            except RateLimitError as error:
+                self.cache[('dex_pause',)] = time.time() + max(1, error.retry_after)
+            except DataError:
+                pass
+        if not isinstance(rows, list):
+            try:
+                rows = self.gecko_ticker_rows(ticker)
+            except DataError:
+                cached = self.cache.get(key)
+                if cached and cached[1] and time.time() - cached[0] < 3600:
+                    return cached[1]
+                raise DataError('La búsqueda por símbolo está temporalmente limitada. Pega el contrato (CA) para consultar el proyecto.') from None
         found={}
         for row in rows:
             if not isinstance(row,dict):continue
@@ -445,6 +468,41 @@ class Scanner:
         results=sorted(found.values(),key=lambda x:(-x['liquidity'],x['chain'],x['mint']))
         self.cache[key]=(time.time(),results)
         return results
+
+    def gecko_ticker_rows(self, ticker):
+        if time.time() < self.cache.get(('gecko_market_pause',), 0):
+            raise DataError('Búsqueda temporalmente limitada.')
+        try:
+            data = self.transport('https://api.geckoterminal.com/api/v2/search/pools?query=' +
+                                  ticker + '&include=base_token', timeout=4)
+        except RateLimitError as error:
+            self.cache[('gecko_market_pause',)] = time.time() + max(1, error.retry_after)
+            raise
+        if not isinstance(data, dict) or not isinstance(data.get('data'), list):
+            raise DataError('Respuesta de búsqueda incompleta.')
+        tokens = {t['id']: t['attributes'] for t in (data.get('included') or [])
+                  if isinstance(t, dict) and t.get('type') == 'token' and isinstance(t.get('id'), str)
+                  and isinstance(t.get('attributes'), dict)}
+        if data['data'] and not tokens:
+            raise DataError('Faltan los contratos en la respuesta.')
+        chains = {network: chain for chain, network in GECKO_NETWORKS.items()}
+        rows = []
+        for pool in data['data']:
+            if not isinstance(pool, dict):
+                continue
+            rel = pool.get('relationships') or {}
+            token_id = ((rel.get('base_token') or {}).get('data') or {}).get('id')
+            token = tokens.get(token_id)
+            if not token or not valid_contract(token.get('address')):
+                continue
+            network = token_id.rsplit('_', 1)[0]
+            if network not in chains or not same_token(token_id[len(network)+1:], token['address']):
+                continue
+            if not str(pool.get('id', '')).startswith(network + '_'):
+                continue
+            rows.append({'chainId': chains[network], 'baseToken': token,
+                         'liquidity': {'usd': (pool.get('attributes') or {}).get('reserve_in_usd')}})
+        return rows
 
     def provider_security(self, source, chain, mint, force=False):
         key = ('security_negative', source, chain, normalized(mint))
@@ -636,7 +694,7 @@ class Scanner:
             rows.sort(key=lambda p:number((p.get('liquidity') or {}).get('usd')) or 0,reverse=True)
             for row in rows:
                 meta=row.get('info') or {}
-                urls.append(meta.get('imageUrl'))
+                urls.extend((meta.get('imageUrl'), meta.get('header')))
         except DataError:
             pass
         return list(dict.fromkeys(u for u in map(token_image_url, urls) if u))[:6]
@@ -653,7 +711,7 @@ class Scanner:
         with ThreadPoolExecutor(max_workers=6) as pool:
             sizes=list(pool.map(measure,urls))
         ranked=sorted(zip(urls,sizes),key=lambda item:image_quality(item[1]),reverse=True)
-        return [u for u,_ in ranked],any(image_quality(size)[0]>=2 for size in sizes)
+        return [u for u,_ in ranked], any(image_quality(size)[0] >= 2 for size in sizes)
 
     def extra_images(self,mint):
         # Fallback metadata is cached independently from live market refreshes.
@@ -760,11 +818,7 @@ class Scanner:
         return self.market(mint)
 
     def gecko_market(self,mint):
-        networks={'solana':'solana','ethereum':'eth','bsc':'bsc','base':'base',
-                  'arbitrum':'arbitrum','polygon':'polygon_pos','avalanche':'avax',
-                  'optimism':'optimism','fantom':'ftm','ton':'ton','sui':'sui',
-                  'tron':'tron','hyperevm':'hyperevm'}
-        network=networks.get(self.chain)
+        network=GECKO_NETWORKS.get(self.chain)
         if not network:raise DataError('Red sin cobertura de reserva.')
         key=('gecko_market',self.chain,normalized(mint))
         hit=self.cache.get(key)
@@ -1176,7 +1230,6 @@ class Scanner:
             if (pair.get('source') != 'GMGN' or number(info.get('total_supply')) is None
                     or number(info.get('holder_count')) is None):
                 jobs['token_report'] = (lambda: self.solana_report(mint), {})
-            jobs['aser_signals'] = (lambda: self.aser_signals(mint), None)
         if not refreshing:
             jobs['images'] = (lambda: self.rank_images(self.images(mint, info))[0], [])
         results = {}
@@ -1191,10 +1244,6 @@ class Scanner:
         result = dict(results['activity'])
         result.update({key: results[key] for key in ('sniper_text', 'bundler_text', 'dev_sell_text', 'largest_holder')})
         result['dex_paid'] = results['dex_paid']
-        if results.get('aser_signals') is not None:
-            result['aser_signals'] = results['aser_signals']
-        else:
-            result.pop('aser_signals', None)
         logos = results.get('images', [])
         report = results.get('token_report') or {}
         if report:
@@ -1524,29 +1573,42 @@ def aser_report(mint,data):
     return '\n'.join(lines)
 
 
-def sentiment_button():
-    return {'text': '🌡️ Miedo y codicia', 'url': 'https://coinmarketcap.com/es/charts/fear-and-greed-index/'}
+def keyboard(mint, pool, chain='solana', ref=None):
+    def action(label, verb):
+        data = f'{verb}:{chain}:{mint}'
+        if len(data.encode()) > 64 and ref:
+            data = f'{verb}:ref_{ref}'
+        return {'text': label, 'callback_data': data}
 
-
-def keyboard(mint, pair, preference='dexscreener'):
-    urls = {'dexscreener': f'https://dexscreener.com/solana/{pair}',
-            'dextools': f'https://www.dextools.io/app/en/solana/pair-explorer/{pair}'}
-    labels = {'dexscreener': 'DexScreener', 'dextools': 'DEXTools'}
-    order = [preference, 'dextools' if preference == 'dexscreener' else 'dexscreener']
-    return {'inline_keyboard': [
-        [({'text': labels[k] + (' ★' if k == preference else ''), 'url': urls[k]} if valid_address(pair) else {'text': labels[k], 'callback_data': 'missingpool'}) for k in order],
-        [{'text': '🫧 Mapa', 'url': f'https://app.bubblemaps.io/sol/token/{mint}'},
-         {'text': '👥 Holders', 'callback_data': f'holders:{mint}'}],
-        [{'text': '🎯 Snipers', 'callback_data': f'snipers:{mint}'},
-         {'text': '🏔 ATH', 'callback_data': f'ath:{mint}'}],
-        [{'text': 'GMGN', 'url': f'https://gmgn.ai/sol/token/{mint}'},
-         {'text': 'Solscan', 'url': f'https://solscan.io/token/{mint}'}],
-        [{'text': '🔍 Escáner', 'callback_data': f'security:{mint}'}],
-        [{'text': '🔄 Actualizar', 'callback_data': f'scan:{mint}'},
-         {'text': 'ℹ Fuentes', 'callback_data': f'sources:{mint}'}],
-        [{'text': '📊 Actividad', 'callback_data': f'activity:{mint}'}],
-        [sentiment_button()],
-    ]}
+    dex = {'text': 'DexScreener', 'url': f'https://dexscreener.com/{chain}/{pool or mint}'}
+    charts = [dex]
+    networks = {'solana':'solana', 'ethereum':'ether', 'bsc':'bnb', 'base':'base',
+                'arbitrum':'arbitrum', 'avalanche':'avalanche', 'polygon':'polygon'}
+    if chain in networks:
+        charts.append({'text':'DEXTools', 'url':f'https://www.dextools.io/app/en/{networks[chain]}/pair-explorer/{pool}'}
+                      if pool else {'text':'DEXTools', 'callback_data':'missingpool'})
+    rows = [charts]
+    explorers = {'solana':('SolScan','solscan.io'), 'ethereum':('Etherscan','etherscan.io'),
+                 'bsc':('BscScan','bscscan.com'), 'base':('BaseScan','basescan.org'),
+                 'arbitrum':('Arbiscan','arbiscan.io'), 'polygon':('PolygonScan','polygonscan.com'),
+                 'optimism':('OP Mainnet','optimistic.etherscan.io')}
+    links = []
+    if chain in explorers:
+        name, host = explorers[chain]
+        links.append({'text':name, 'url':f'https://{host}/token/{mint}'})
+    maps = {'solana':'sol', 'ethereum':'eth', 'bsc':'bsc', 'base':'base', 'arbitrum':'arbitrum',
+            'avalanche':'avalanche', 'polygon':'polygon', 'hyperevm':'hyperevm', 'arc':'arc',
+            'robinhood':'robinhood', 'monad':'monad', 'sonic':'sonic', 'aptos':'aptos','tron':'tron','ton':'ton'}
+    if chain in maps:
+        url = (f'https://app.bubblemaps.io/sol/token/{mint}' if chain == 'solana' else
+               'https://v2.bubblemaps.io/map?' + urllib.parse.urlencode({'chain':maps[chain], 'address':mint}))
+        links.append({'text':'Mapa de burbujas 🫧', 'url':url})
+    if links:
+        rows.append(links)
+    if chain == 'solana':
+        rows.append([action('ASER', 'aser'), action('Investigar','investigar')])
+    rows.append([action('Actualizar','refresh')])
+    return {'inline_keyboard':rows}
 
 
 def compact(value, money=False):
@@ -1820,13 +1882,8 @@ def probe_image_size(url):
 
 def image_quality(size):
     if not size or min(size)<=0:return (0,0)
-    w,h=size;ratio=w/h
-    # Wide high-resolution header first, then a sharp square logo.
-    if 1.5<=ratio<=4 and w>=1280 and h>=480:level=3
-    elif .75<=ratio<=1.33 and min(w,h)>=512:level=2
-    elif min(w,h)>=256:level=1
-    else:level=0
-    return level,w*h
+    w,h=size
+    return (2 if max(w,h)>=3840 and min(w,h)>=2160 else 1), w*h
 
 
 def token_image_url(value):
@@ -2070,22 +2127,15 @@ def call_origin(msg):
         return {'author': ' '.join(author.split())[:48], 'posted': msg['date'], 'id': msg['message_id']}
 
 
-def call_lines(call, current_cap=None):
+def call_lines(call):
     if not call:
         return []
     author, posted, cap = call
-    minutes = max(0, int(time.time() - posted) // 60)
-    days, hours = divmod(minutes // 60, 24)
-    elapsed = (f'hace {days} d {hours} h' if days else
-               f'hace {hours} h {minutes % 60} min' if hours else
-               f'hace {minutes} min' if minutes else 'ahora')
-    lines = [f'📣 <b>PRIMERA CALL DEL GRUPO</b> · {esc(author, 48)} · {elapsed}']
+    when = datetime.fromtimestamp(posted, timezone.utc).strftime('%d/%m/%Y %H:%M UTC')
+    rows = [f'📣 <b>ÚLTIMA CALL</b> · {esc(author, 48)} · {when}']
     if cap is not None:
-        value = compact(cap, True)
-        if cap > 0 and current_cap is not None and current_cap > 0:
-            value += ' → ' + compact(current_cap, True) + ' · ' + change((current_cap / cap - 1) * 100)
-        lines.append('└ Capitalización: <b>' + value + '</b>')
-    return lines
+        rows.append(metric('└ Capitalización en la call', compact(cap, True)))
+    return rows
 
 
 def card(mint, pair, fetched, info=None):
@@ -2131,21 +2181,33 @@ def card(mint, pair, fetched, info=None):
     if ath is not None and ath > 0 and (current is None or current <= ath):
         circulating = number(info.get('circulating_supply'))
         if circulating is not None and circulating > 0:
-            peak = metric('MC al ATH', '≈ ' + compact(ath * circulating, True))
-        else:
-            peak = metric('Precio ATH', fmt(ath, money=True))
+            stats.append(metric('Capitalización al ATH', '≈ ' + compact(ath * circulating, True)))
+        stats.append(metric('Precio ATH', fmt(ath, money=True)))
         if current is not None and current > 0:
-            distance = change((current / ath - 1) * 100).removeprefix('🔴 ').replace('-', '−', 1)
-            peak += ' · <b>' + distance + '</b>'
-        stats.append(peak)
+            stats.append(metric('Desde el ATH', change((current / ath - 1) * 100)))
     stats.extend([
         metric('Supply total', supply_text),
         metric('Liquidez', compact((pair.get('liquidity') or {}).get('usd'), True)),
         metric('Volumen 24 h', compact((pair.get('volume') or {}).get('h24'), True)),
-        metric('Cambio 24 h', change(changes.get('h24'))),
+        ' · '.join(filter(None, (metric('5 min', change(changes.get('m5'))),
+                                 metric('1 hora', change(changes.get('h1')))))),
+        metric('24 horas', change(changes.get('h24'))),
     ])
+    extra_tx = ((pair.get('activity_extra') or {}).get('txns') or {}).get('h24') or {}
+    counts = [compact(tx.get(side) if number(tx.get(side)) is not None else extra_tx.get(side))
+              for side in ('buys', 'sells')]
+    if '—' not in counts:
+        stats.append(metric('Compras / Ventas 24 h', ' / '.join(counts)))
     stats.append(metric('Holders', compact(info.get('holder_count'))))
     lines += section('📊 <b>TOKEN STATS</b>', stats, branches=True)
+    liq = number((pair.get('liquidity') or {}).get('usd'))
+    volume = number((pair.get('volume') or {}).get('h24'))
+    activity = []
+    if liq is not None and liq >= 0 and cap and cap > 0:
+        activity.append(metric('Liquidez / MC', f'{100 * liq / cap:.2f}%'))
+    if volume is not None and volume >= 0 and liq and liq > 0:
+        activity.append(metric('Volumen / liquidez 24 h', f'{volume / liq:.2f}×'))
+    lines += section('⚡ <b>ACTIVIDAD DEL PAR</b>', activity, branches=True)
     distribution = [metric('Top 10', ratio(stat.get('top_10_holder_rate'))),
                     metric('Mayor holder', ratio(pair.get('largest_holder')))]
     for key in ('sniper_text', 'bundler_text'):
@@ -2156,8 +2218,9 @@ def card(mint, pair, fetched, info=None):
                 label = label.replace('Snipers', '🎯 Snipers actuales', 1)
             distribution.append(bold_metric(label))
     distribution.extend([metric('Equipo', ratio(stat.get('dev_team_hold_rate'))),
-                         metric('Creador', short(dev.get('creator_address')))])
-    sale = {'🔴 Sí': '🔴 Sí', '🟢 No detectado': '🟢 No se detectaron ventas'}.get(
+                         metric('Par', short(pair.get('pairAddress'))),
+                         metric('DEV', short(dev.get('creator_address')))])
+    sale = {'🔴 Sí': '🔴 Sí', '🟢 No detectado': '🟢 No detectado'}.get(
         pair.get('dev_sell_text'))
     distribution.append(metric('Ventas del DEV', sale))
     block = section('👥 <b>DISTRIBUCIÓN Y DEV</b>', distribution, branches=True)
@@ -2168,11 +2231,8 @@ def card(mint, pair, fetched, info=None):
         lines.append(metric('🦉 DEX pagado', '🟢 Sí' if paid else '🔴 No'))
     links = project_links(info, pair)
     if links:
-        lines.append('🌐 <b>REDES SOCIALES</b> · ' + ' · '.join(links))
-    summary = aser_summary(pair.get('aser_signals'))
-    if summary:
-        lines.append(summary)
-    lines += call_lines(pair.get('first_call'), number(pair.get('marketCap')))
+        lines.extend(['🌐 <b>REDES SOCIALES</b>', ' · '.join(links)])
+    lines += call_lines(pair.get('last_call'))
     lines += [f'📝 <b>CA</b> <code>{mint}</code>','<i>🔄 <b>ÚLTIMA CONSULTA</b>: <b>'+datetime.fromtimestamp(fetched,timezone.utc).strftime('%d/%m/%Y %H:%M:%S UTC')+'</b></i>']
     return '\n'.join(line for line in lines if line)
 
@@ -2374,10 +2434,10 @@ class Bot:
         logos = logo if isinstance(logo, list) else [logo]
         if self.scanner and hasattr(self.scanner,'rank_images'):
             logos,sharp=self.scanner.rank_images(logos)
-            if not sharp and fallback and not project:
+            if not sharp and fallback:
                 logos,_=self.scanner.rank_images(logos+fallback())
                 fallback=None
-        fits = caption_length(text) <= CAPTION_LIMIT
+        fits = not project and caption_length(text) <= CAPTION_LIMIT
         sent_photo = limited = False
         for logo in logos:
             if not isinstance(logo,str) or not logo.startswith('https://') or len(logo)>=2048:
@@ -2392,15 +2452,7 @@ class Bot:
                     payload['reply_markup'] = markup
             try:
                 try:
-                    if project:
-                        try:
-                            result = self.api('sendPhoto', dict(payload, _upload_photo=True, _project=project))
-                        except (DeliveryRetryError, RateLimitError, TelegramRequestError):
-                            raise
-                        except DataError:
-                            result = self.api('sendPhoto', payload)
-                    else:
-                        result = self.api('sendPhoto', payload)
+                    result = self.api('sendPhoto', payload)
                 except TelegramRequestError as error:
                     if error.status != 400:
                         raise
@@ -2461,51 +2513,9 @@ class Bot:
             return None
 
     def network_keyboard(self, chat, mint, pair, user):
-        chain=self.scanner.chain
-        ref=self.scanner.store.reference({'chat':chat,'mint':mint,'chain':chain})
-        data='ref_'+ref
-        markup=keyboard(mint,pair.get('pairAddress'),self.scanner.store.preference(user))
-        for row in markup['inline_keyboard']:
-            for button in row:
-                if ':' in button.get('callback_data',''):
-                    verb=button['callback_data'].split(':')[0]
-                    direct='refresh:'+chain+':'+mint
-                    button['callback_data']=direct if verb=='scan' and len(direct.encode())<=64 else verb+':'+data
-        base = markup['inline_keyboard']
-        scanner, refresh, activity, sentiment = base[4:]
-        if chain=='solana':
-            investigation = {'text':'🕵️ Investigar','callback_data':'investigar:'+mint}
-            aser = {'text':'📡 ASER','callback_data':'aser:'+data}
-            return {'inline_keyboard': base[:4] + [
-                scanner + [investigation], [aser] + activity, refresh, sentiment]}
-        q=urllib.parse.quote
-        pool=pair.get('pairAddress')
-        charts=[{'text':'DexScreener','url':f'https://dexscreener.com/{chain}/{q(pool or mint,safe="")}'}]
-        dt={'ethereum':'ether','bsc':'bnb','base':'base','arbitrum':'arbitrum','avalanche':'avalanche','polygon':'polygon'}
-        if pool and chain in dt:
-            charts.append({'text':'DEXTools','url':f'https://www.dextools.io/app/en/{dt[chain]}/pair-explorer/{q(pool,safe="")}'})
-        map_chains = {'ethereum':'eth', 'bsc':'bsc', 'base':'base', 'arbitrum':'arbitrum',
-                      'avalanche':'avalanche', 'polygon':'polygon', 'hyperevm':'hyperevm',
-                      'arc':'arc', 'robinhood':'robinhood', 'monad':'monad', 'sonic':'sonic',
-                      'aptos':'aptos', 'tron':'tron', 'ton':'ton'}
-        holders = [markup['inline_keyboard'][1][1]]
-        if chain in map_chains:
-            query = urllib.parse.urlencode({'chain':map_chains[chain], 'address':mint})
-            holders.insert(0, {'text':'🫧 Mapa', 'url':'https://v2.bubblemaps.io/map?' + query})
-        rows = [charts, holders, markup['inline_keyboard'][2]]
-        providers = []
-        if chain in GMGN_CHAINS:
-            providers.append({'text':'GMGN','url':f'https://gmgn.ai/{GMGN_CHAINS[chain]}/token/{mint}'})
-        explorers = {'ethereum':('Etherscan','etherscan.io'), 'base':('BaseScan','basescan.org'),
-                     'bsc':('BscScan','bscscan.com'), 'arbitrum':('Arbiscan','arbiscan.io'),
-                     'polygon':('PolygonScan','polygonscan.com'), 'optimism':('OP Mainnet','optimistic.etherscan.io')}
-        if chain in explorers:
-            name, host = explorers[chain]
-            providers.append({'text':name, 'url':f'https://{host}/token/{q(mint, safe="")}'})
-        if providers:
-            rows.append(providers)
-        rows.extend([scanner + activity, refresh, sentiment])
-        return {'inline_keyboard':rows}
+        chain = self.scanner.chain
+        ref = self.scanner.store.reference({'chat':chat, 'mint':mint, 'chain':chain})
+        return keyboard(mint, pair.get('pairAddress'), chain, ref)
 
     def settings(self, chat):
         self.send(chat, 'Elige tu gráfico preferido. Siempre tendrás disponibles los dos botones.',
@@ -2656,7 +2666,7 @@ class Bot:
                 action = 'scan'
         group = msg['chat'].get('type') in ('group', 'supergroup')
         origin = call_origin(msg) if (group and not callback and action == 'scan'
-                                      and (valid_contract(arg) or network_contract(arg))) else None
+                                      and (valid_contract(arg) or network_contract(arg) or arg.startswith('$'))) else None
         if action=='scan' and not callback and text.startswith('/') and re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,19}',arg):
             arg = '$' + arg.upper()
         if action=='scan' and re.fullmatch(r'\$[A-Za-z][A-Za-z0-9_]{0,19}',arg):
@@ -2673,7 +2683,7 @@ class Bot:
                     native, logos = self.scanner.native_card(asset)
                 except DataError:
                     return self.send(chat, f'La cotización de {esc(name)} (${esc(symbol)}) no está disponible ahora. Inténtalo más tarde.')
-                return self.send_card(chat, native, {'inline_keyboard': [[sentiment_button()]]}, logos, project=(name, symbol, chain))
+                return self.send_card(chat, native, None, logos, project=(name, symbol, chain))
             try:matches=self.scanner.search_ticker(arg)
             except DataError as error:return self.send(chat,esc(str(error),200))
             if len(matches)==1:
@@ -2685,8 +2695,8 @@ class Bot:
                 for result in matches[:30]:
                     address=result['mint']
                     direct='scan:'+result['chain']+':'+address
-                    if len(direct.encode())>64:
-                        ref=self.scanner.store.reference({'chat':chat,'chain':result['chain'],'mint':address})
+                    if len(direct.encode())>64 or origin:
+                        ref=self.scanner.store.reference({'chat':chat,'chain':result['chain'],'mint':address, 'call_origin':origin, 'caller':user})
                         direct='scan:ref_'+ref
                     label=result['name'][:22]+' · '+result['chain'].title()+' · '+address[:5]+'…'+address[-5:]
                     rows.append([{'text':label,'callback_data':direct}])
@@ -2697,7 +2707,7 @@ class Bot:
             'Actualizar' in b.get('text','')
             for row in (msg.get('reply_markup') or {}).get('inline_keyboard',[]) for b in row))
         if action == 'missingpool':
-            message = 'GMGN no ha devuelto un pool válido para abrir este gráfico. Puedes usar el botón GMGN.'
+            message = 'Falta la dirección del par para abrir este gráfico.'
             return self.callback_notice(callback, message) if callback else self.send(chat, message)
         if action in ('start', 'help'):
             return self.send(chat, HELP)
@@ -2731,7 +2741,7 @@ class Bot:
                 return self.callback_notice(callback,message) if callback else self.send(chat,message)
             chain,arg=ref['chain'],ref['mint']
             if group and callback and not refreshing and action == 'scan':
-                origin = ref.get('call_origin')
+                origin = ref.get('call_origin') if ref.get('caller', user) == user else None
         elif ':' in arg:
             chain,arg=arg.split(':',1)
             chain=canonical_chain(chain)
@@ -2787,19 +2797,12 @@ class Bot:
                 current=comparison_snapshot(arg,pair,fetched,info)
                 self._delivery_snapshot = {'chat': chat, 'value': current,
                                            'message_id': msg.get('message_id') if refreshing else None}
-                previous = self.scanner.store.card_snapshot(chat, msg['message_id']) if refreshing else None
                 if group:
-                    first_call = self.scanner.store.first_call(call_key)
-                    if not first_call and previous and previous.get('mint') == arg and previous.get('chain') == chain:
-                        first_call = previous.get('first_call')
-                    current['first_call'] = first_call
-                    pair = dict(pair, first_call=first_call)
+                    last_call = self.scanner.store.last_call(call_key)
+                    pair = dict(pair, last_call=last_call)
                 text=card(arg,pair,fetched,info)
                 markup=self.network_keyboard(chat,arg,pair,user)
                 if refreshing:
-                    delta = comparison_text(previous,current)
-                    if delta:
-                        text += '\n' + delta
                     result=self.edit_card(msg,text,markup)
                     if result:
                         self.scanner.store.card_snapshot(chat,msg['message_id'],current)
@@ -2917,7 +2920,7 @@ def main():
         try:
             pair, _, fetched = scanner.market(mint)
             print(card(mint, pair, fetched))
-            print(json.dumps(keyboard(mint, pair.get('pairAddress')), ensure_ascii=False, indent=2))
+            print(json.dumps(keyboard(mint, pair.get('pairAddress'), scanner.chain), ensure_ascii=False, indent=2))
         except DataError as error:
             parser.exit(1, f'{error}\n')
         return
