@@ -144,9 +144,7 @@ def fmt(value, money=False, ratio=False):
     if ratio:
         return f'{n * 100:.2f}%'
     if money:
-        sign = '-' if n < 0 else ''
-        n = abs(n)
-        return sign + '$' + (f'{n:,.2f}' if n >= 1 else (format(Decimal(format(n, '.6g')), 'f').rstrip('0').rstrip('.') if n else '0'))
+        return '$' + (f'{n:,.2f}' if abs(n) >= 1 else (format(Decimal(format(n, '.6g')), 'f').rstrip('0').rstrip('.') if n else '0'))
     return f'{n:,.8f}'.rstrip('0').rstrip('.')
 
 
@@ -218,6 +216,9 @@ class Store:
         self.lock = threading.RLock()
         self.db = sqlite3.connect(path, check_same_thread=False)
         with self.lock:
+            self.db.execute("""CREATE TABLE IF NOT EXISTS first_calls (
+                chat INTEGER, chain TEXT, mint TEXT, posted INTEGER, message_id INTEGER,
+                author TEXT NOT NULL, market_cap REAL, PRIMARY KEY(chat, chain, mint))""")
             self.db.execute("""CREATE TABLE IF NOT EXISTS last_calls (
                 chat INTEGER, chain TEXT, mint TEXT, posted INTEGER, message_id INTEGER,
                 author TEXT NOT NULL, market_cap REAL, PRIMARY KEY(chat, chain, mint))""")
@@ -248,7 +249,7 @@ class Store:
     def prune(self, days=30):
         """Borra referencias y snapshots de botones con más de `days` días."""
         with self.lock:
-            self.db.execute("DELETE FROM state WHERE (key LIKE 'ref:%' OR key LIKE 'card:%' OR key LIKE 'delivery:%') AND updated < ?",
+            self.db.execute("DELETE FROM state WHERE (key LIKE 'ref:%' OR key LIKE 'card:%') AND updated < ?",
                             (time.time() - days * 86400,))
             self.db.commit()
 
@@ -321,6 +322,7 @@ class Scanner:
         self.cache = {}
         self.gmgn_blocked_until = 0
         self.gmgn_neg = {}        # consultas auxiliares fallidas: (clave) -> instante
+        self.gmgn_aux_fails = 0   # fallos auxiliares consecutivos
         self.chain = "solana"
         self.dex_lock = threading.RLock()
         self.gmgn_lock = threading.RLock()
@@ -1126,6 +1128,7 @@ class Scanner:
         data = data.get('data', data)
         if not isinstance(data, dict):
             fail('Formato GMGN no reconocido.')
+        self.gmgn_aux_fails = 0
         self.cache[key] = (time.time(), data)
         return data
 
@@ -1357,10 +1360,6 @@ class Scanner:
         ath = number(info.get('ath_price'))
         current = number(pair.get('priceUsd'))
         if ath is None or ath <= 0:
-            if pair.get('source') != 'GMGN':
-                return ('<b>ATH de precio</b>\nNo disponible: este dato solo lo aporta GMGN '
-                        '(requiere ENABLE_GMGN=1 y gmgn-cli instalado). Fuente de esta consulta: '
-                        + esc(pair.get('source') or 'otra') + '.\nATH histórico sin verificar.')
             return ('<b>ATH de precio · GMGN</b>\nNo disponible en la respuesta de GMGN.\n'
                     'ATH histórico sin verificar. No se calcula con el suministro actual.')
         if current is not None and ath < current:
@@ -1514,7 +1513,6 @@ def security_assessment(chain,sources,market=None):
     elif score<SCORE_WARN:verdict='RIESGO ALTO'
     elif score<SCORE_OK:verdict='PRECAUCIÓN'
     elif evidence<5 or len(sources)<2:verdict='ANÁLISIS PARCIAL'
-    elif flags:verdict='AVISOS DETECTADOS'
     else:verdict='SIN ALERTAS CRÍTICAS DETECTADAS'
     return {'score':score,'verdict':verdict,'flags':[name for name,_ in flags],
             'coverage':'parcial' if evidence<5 or len(sources)<2 else 'múltiples fuentes'}
@@ -1618,6 +1616,20 @@ def aser_first_signal(data):
     return min(rows,key=lambda r:number(r['time']))
 
 
+def aser_summary(data):
+    if not data:return ''
+    ns,nt=len(data['signals']),len(data['theses'])
+    if not ns and not nt:return ''
+    parts=[]
+    if ns:
+        first=aser_first_signal(data)
+        mc=number(first.get('mcap_usd')) if first else None
+        value=compact(mc,True) if mc is not None and mc>=0 else '—'
+        parts.append('<b>'+str(ns)+'</b> señal'+('es' if ns!=1 else '')+(' · 1ª call MC <b>'+value+'</b>' if value != '—' else ''))
+    if nt:parts.append('<b>'+str(nt)+'</b> mención'+('es' if nt!=1 else '')+' comunidad')
+    return '📡 <b>ASER</b>: '+' · '.join(parts)
+
+
 def aser_report(mint,data):
     lines=['📡 <b>ASER · Señales y comunidad</b>','Solana · '+f'<code>{mint}</code>']
     def when(row):
@@ -1653,13 +1665,11 @@ def aser_report(mint,data):
     return '\n'.join(lines)
 
 
-def keyboard(mint, pool, chain='solana', ref=None, prefer='dexscreener'):
+def keyboard(mint, pool, chain='solana', ref=None):
     def action(label, verb):
         data = f'{verb}:{chain}:{mint}'
         if len(data.encode()) > 64 and ref:
             data = f'{verb}:ref_{ref}'
-        if len(data.encode()) > 64:
-            return None  # sin referencia no cabe en el límite de Telegram (64 bytes)
         return {'text': label, 'callback_data': data}
 
     dex = {'text': 'DexScreener', 'url': f'https://dexscreener.com/{chain}/{pool or mint}'}
@@ -1669,8 +1679,6 @@ def keyboard(mint, pool, chain='solana', ref=None, prefer='dexscreener'):
     if chain in networks:
         charts.append({'text':'DEXTools', 'url':f'https://www.dextools.io/app/en/{networks[chain]}/pair-explorer/{pool}'}
                       if pool else {'text':'DEXTools', 'callback_data':'missingpool'})
-    if prefer == 'dextools' and len(charts) == 2:
-        charts.reverse()
     rows = [charts]
     explorers = {'solana':('SolScan','solscan.io'), 'ethereum':('Etherscan','etherscan.io'),
                  'bsc':('BscScan','bscscan.com'), 'base':('BaseScan','basescan.org'),
@@ -1690,26 +1698,19 @@ def keyboard(mint, pool, chain='solana', ref=None, prefer='dexscreener'):
     if links:
         rows.append(links)
     if chain == 'solana':
-        rows.append([b for b in (action('ASER', 'aser'), action('Investigar','investigar')) if b])
-    rows.append([b for b in (action('Actualizar','refresh'),) if b])
-    return {'inline_keyboard':[row for row in rows if row]}
+        rows.append([action('ASER', 'aser'), action('Investigar','investigar')])
+    rows.append([action('Actualizar','refresh')])
+    return {'inline_keyboard':rows}
 
 
 def compact(value, money=False):
     n = number(value)
     if n is None:
         return '—'
-    prefix = ('-' if n < 0 else '') + ('$' if money else '')
-    size = abs(n)
-    scales = ((1e12, 'T'), (1e9, 'B'), (1e6, 'M'), (1e3, 'K'))
-    for index, (scale, suffix) in enumerate(scales):
-        if size >= scale:
-            text = f'{size / scale:.2f}'
-            if float(text) >= 1000 and index > 0:
-                # 999.999K se redondea a 1000.00: se sube a la escala superior (1M).
-                scale, suffix = scales[index - 1]
-                text = f'{size / scale:.2f}'
-            return prefix + text.rstrip('0').rstrip('.') + suffix
+    prefix = '$' if money else ''
+    for scale, suffix in ((1e12, 'T'), (1e9, 'B'), (1e6, 'M'), (1e3, 'K')):
+        if abs(n) >= scale:
+            return prefix + f'{n / scale:.2f}'.rstrip('0').rstrip('.') + suffix
     return fmt(n, money=money)
 
 
@@ -2174,8 +2175,7 @@ def visible_rows(text):
     aliases = {'MC':'Capitalización', 'MC al ATH':'Capitalización al ATH', 'Precio':'Precio actual',
                'Supply':'Supply total', 'C / V 24 h':'Compras / Ventas 24 h',
                'Vol / Liq 24 h':'Volumen / liquidez 24 h', 'Liq / MC':'Liquidez / MC',
-               'Snipers':'Snipers actuales',
-               'MC en la call':'Capitalización en la call'}
+               'Snipers':'Snipers actuales'}
     for line in text.splitlines():
         line = line.lstrip('├└ ')
         if line.startswith(('📝', '🔄', '<i>', '📌')):
@@ -2250,6 +2250,52 @@ def comparison_snapshot(mint,pair,fetched,info):
             'liquidity':number((pair.get('liquidity') or {}).get('usd')),
             'holders':pair.get('gmgn_holders'),
             'top10':number((info.get('stat') or {}).get('top_10_holder_rate'))}
+
+
+def comparison_text(old,new):
+    if not old or any(old.get(k) != new.get(k) for k in ('mint', 'chain', 'source', 'pool')):
+        return ''
+    elapsed = max(0, int(new['time'] - old['time']))
+    age = f'{elapsed}s' if elapsed < 60 else f'{elapsed // 60} min' if elapsed < 3600 else f'{elapsed // 3600}h {(elapsed % 3600) // 60} min'
+    rows = []
+    comparable = False
+    for key, label in [('price', 'Precio'), ('liquidity', 'Liquidez'), ('holders', 'Holders'), ('top10', 'Top 10')]:
+        before, after = number(old.get(key)), number(new.get(key))
+        if before is None or after is None or min(before, after) < 0:
+            continue
+        if key == 'top10':
+            if max(before, after) > 1:
+                continue
+            previous, current = f'{before * 100:.2f}%', f'{after * 100:.2f}%'
+            value = f'{previous} → {current}' if previous != current else ''
+        elif key == 'holders':
+            value = f'{after - before:+.0f}'
+        elif before > 0:
+            value = f'{(after / before - 1) * 100:+.2f}%'
+        elif after == 0:
+            value = ''
+        else:
+            continue
+        comparable = True
+        if value and value not in ('+0', '-0', '+0.00%', '-0.00%'):
+            rows.append(metric(label, value))
+    if rows:
+        return '\n'.join(section(f'🔄 <b>CAMBIOS · {age}</b>', rows, branches=True))
+    return f'🔄 <b>Sin cambios · {age}</b>' if comparable else ''
+
+
+def audit_summary(chain,sources,market=None):
+    result=security_assessment(chain,sources,market)
+    providers=[name for name in ('GoPlus','Honeypot.is','RugCheck') if sources.get(name)]
+    label=' + '.join(providers) if providers else 'SCAN'
+    score=result['score'] if providers else None
+    if score is None:
+        value='⚪ <b>—</b>'
+    else:
+        color='🟢' if score>=SCORE_OK else '🟠' if score>=SCORE_WARN else '🔴'
+        value=f'{color} <b>{score}/100</b>'
+        if result['verdict']=='RIESGO CRÍTICO':value+=' · ⚠️ Crítico'
+    return '🛡️ <b>AUDIT '+label.upper()+'</b>: '+value+' · Índice SCAN'
 
 
 def bold_metric(text):
@@ -2492,10 +2538,10 @@ def icon_markup(payload, ids):
                     f'<tg-emoji emoji-id="{ids[glyph]}">{glyph}</tg-emoji> DEX pagado')
     keyboard=payload.get('reply_markup',{}).get('inline_keyboard')
     if keyboard:
-        labels={'ASER':5,'Actualizar':8}
+        labels={'🔍 Escáner':9,'📡 ASER':5,'🔄 Actualizar':8,'🏔 ATH':1}
         def button(b):
             i=labels.get(b.get('text'))
-            return b if i is None else dict(b,icon_custom_emoji_id=ids[PACK_EMOJI[i]])
+            return b if i is None else dict(b,text=b['text'].split(' ',1)[1],icon_custom_emoji_id=ids[PACK_EMOJI[i]])
         result['reply_markup']={'inline_keyboard':[[button(b) for b in row] for row in keyboard]}
     return result
 
@@ -2647,10 +2693,10 @@ class Bot:
     def network_keyboard(self, chat, mint, pair, user):
         chain = self.scanner.chain
         ref = self.scanner.store.reference({'chat':chat, 'mint':mint, 'chain':chain})
-        return keyboard(mint, pair.get('pairAddress'), chain, ref, self.scanner.store.preference(user))
+        return keyboard(mint, pair.get('pairAddress'), chain, ref)
 
     def settings(self, chat):
-        self.send(chat, 'Elige tu gráfico preferido. Siempre tendrás disponibles los dos botones; el elegido aparecerá primero.',
+        self.send(chat, 'Elige tu gráfico preferido. Siempre tendrás disponibles los dos botones.',
                   {'inline_keyboard': [[{'text': 'DexScreener', 'callback_data': 'pref:dexscreener'},
                                         {'text': 'DEXTools', 'callback_data': 'pref:dextools'}]]})
 
@@ -2762,9 +2808,9 @@ class Bot:
         if not msg or 'chat' not in msg:
             return
         chat = msg['chat']['id']
-        if not callback and msg['chat'].get('type')=='private' and (msg.get('text') or '').strip()=='/miid':
+        if not callback and msg['chat'].get('type')=='private' and msg.get('text','').strip()=='/miid':
             return self.send(chat,'Tu ID de Telegram es <code>'+str(chat)+'</code>.')
-        if (not callback and msg['chat'].get('type')=='private' and (msg.get('text') or '').strip()=='/iconos'
+        if (not callback and msg['chat'].get('type')=='private' and msg.get('text','').strip()=='/iconos'
                 and str(chat)==os.getenv('SCAN_OWNER_ID') and msg.get('from',{}).get('id')==chat):
             return self.activate_icons(chat)
         if self.allowed and chat not in self.allowed:
@@ -2910,13 +2956,11 @@ class Bot:
             return self.send(chat,esc(str(error),500))
         self.scanner.chain=chain
         call_key = (chat, chain, arg)
+        claimed = origin is not None and self.scanner.store.claim_call(call_key, origin)
         if time.monotonic() - self.last_request.get(user, -100) < 3:
             message = 'Espera unos segundos antes de la siguiente consulta.'
             return self.callback_notice(callback, message) if callback else self.send(chat, message)
         self.last_request[user] = time.monotonic()
-        # La call solo se registra si la consulta se atiende: un mensaje rechazado
-        # por el límite no debe pisar la call anterior ni borrar su capitalización.
-        claimed = origin is not None and self.scanner.store.claim_call(call_key, origin)
         if callback and not refreshing:
             self.callback_notice(callback)  # quita el indicador de carga del botón
         try:
@@ -3009,21 +3053,14 @@ class Bot:
         if not info.get('url'):
             return
         if os.environ.get('DELETE_WEBHOOK') == '1':
-            try:
-                self.api('deleteWebhook', {})
-            except DataError:
-                raise SystemExit('No se pudo eliminar el webhook. Inténtalo de nuevo.') from None
+            self.api('deleteWebhook', {})
             print('Webhook eliminado; el bot usará long polling.', flush=True)
             return
         raise SystemExit('Este bot tiene un webhook activo y no se puede usar a la vez con getUpdates. '
                          'Ejecútalo en modo webhook o arranca con DELETE_WEBHOOK=1 para pasar a polling.')
 
     def run(self):
-        try:
-            self.username = (self.api('getMe', {}) or {}).get('username') or ''
-        except DataError as error:
-            print('No se pudo consultar getMe al arrancar (' + str(error) + '); se reintentará más tarde.', flush=True)
-            self.username = None
+        self.username = (self.api('getMe', {}) or {}).get('username') or ''
         self.ensure_polling()
         print('Bot iniciado. Pulsa Ctrl+C para detenerlo.', flush=True)
         offset = self.scanner.store.offset()
@@ -3040,21 +3077,14 @@ class Bot:
                 print('Servicio temporalmente no disponible: ' + str(error) + ' Reintento en 10 s.', flush=True)
                 time.sleep(10)
                 continue
-            if not isinstance(updates, list):
-                updates = []
-            for update in updates:
-                update_id = update.get('update_id') if isinstance(update, dict) else None
+            for update in updates or []:
                 try:
                     self.handle(update)
                 except DeliveryRetryError as error:
                     time.sleep(min(error.retry_after, 30))
                     break  # keep offset: the exact pending delivery is retried next poll
-                except Exception as error:
-                    # Un update defectuoso nunca debe tumbar el bucle principal.
-                    print('Error inesperado en update: ' + type(error).__name__, flush=True)
-                if type(update_id) is int:
-                    offset = update_id + 1
-                    self.scanner.store.offset(offset)
+                offset = update['update_id'] + 1
+                self.scanner.store.offset(offset)
             if time.monotonic() >= next_prune:
                 self.scanner.store.prune()
                 next_prune = time.monotonic() + 86400
