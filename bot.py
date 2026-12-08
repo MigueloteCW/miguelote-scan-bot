@@ -1213,7 +1213,14 @@ class Scanner:
         return lines
 
     def investigation(self, mint):
-        report = self.solana_report(mint)
+        try:
+            security = self.provider_security('goplus', 'solana', mint)
+        except DataError:
+            security = {}
+        try:
+            report = self.solana_report(mint)
+        except DataError:
+            report = {}
         creator = report.get('creator')
         if not valid_address(creator):
             try:
@@ -1222,7 +1229,7 @@ class Scanner:
             except DataError:
                 creator = None
         lines = ['🕵️ <b>EXPEDIENTE · SOLANA</b>', f'<code>{mint}</code>', '',
-                 '<b>Historial del DEV</b>']
+                 solana_purchase_screen(security or {}), '', '<b>Historial del DEV</b>']
         transfers, history, sales = [], [], []
         if valid_address(creator):
             lines.append(f'<a href="https://solscan.io/account/{creator}">Billetera del creador · {creator[:6]}…{creator[-4:]}</a>')
@@ -1378,6 +1385,64 @@ def known_flag(value):
     if value in (True,1,'1'):return True
     if value in (False,0,'0'):return False
     return None
+
+
+def solana_purchase_screen(report):
+    """Only explicit GoPlus signals for the queried mint count as evidence."""
+    checks = [
+        ('non_transferable', 'El token no se puede transferir', True),
+        ('closable', 'Una autoridad puede cerrar el token', True),
+        ('balance_mutable_authority', 'Una autoridad puede modificar saldos', True),
+        ('mintable', 'Se pueden emitir más tokens', False),
+        ('freezable', 'Una autoridad puede congelar cuentas', False),
+        ('transfer_fee_upgradable', 'La comisión de transferencia puede cambiar', False),
+    ]
+    state = str(report.get('default_account_state', ''))
+    critical = ['Las cuentas nuevas se crean congeladas'] if state == '2' else []
+    warnings = []
+    missing = state not in ('1', '2')
+    for key, reason, urgent in checks:
+        value = known_flag(report.get(key))
+        if value is None:
+            missing = True
+        elif value:
+            (critical if urgent else warnings).append(reason)
+    hook = report.get('transfer_hook')
+    if isinstance(hook, dict) and hook.get('address'):
+        if known_flag(hook.get('malicious_address')) is True:
+            critical.append('GoPlus identifica un programa de transferencias malicioso')
+        else:
+            warnings.append('Un programa externo interviene en las transferencias')
+    holders = report.get('holders')
+    supply = number(report.get('total_supply'))
+    concentration = None
+    if isinstance(holders, list) and len(holders) == 10 and supply and supply > 0:
+        balances = [number(holder.get('balance')) for holder in holders if isinstance(holder, dict)]
+        addresses = {holder.get('token_account') for holder in holders if isinstance(holder, dict)}
+        if (len(balances) == len(addresses) == 10 and all(isinstance(a, str) and a for a in addresses)
+                and all(b is not None and b >= 0 for b in balances) and sum(balances) <= supply):
+            concentration = 100 * sum(balances) / supply
+            if concentration >= 30:
+                warnings.append(f'Top 10: {concentration:.2f}% del suministro (umbral del bot: 30%). Puede incluir pools.')
+    if critical:
+        verdict = '🔴 Compra desaconsejada por riesgo técnico'
+    elif warnings:
+        verdict = '🟠 Precaución antes de comprar'
+    elif missing:
+        verdict = '⚪ Datos insuficientes para valorar'
+    else:
+        verdict = '🟢 Sin alertas en los controles revisados'
+    lines = ['🛡️ <b>SEGURIDAD · GoPlus</b>', '<b>' + verdict + '</b>']
+    lines.extend('• ' + reason for reason in critical + warnings)
+    if concentration is not None and concentration < 30:
+        lines.append(f'Top 10: {concentration:.2f}% del suministro.')
+    if concentration is None:
+        lines.append('Top 10: sin verificar.')
+    if missing and (critical or warnings):
+        lines.append('Cobertura parcial.')
+    if not missing and not critical and not warnings:
+        lines.append('Controles de emisión, congelación, saldos, transferencias y comisión modificable.')
+    return '\n'.join(lines)
 
 
 def evm_rate(value):
@@ -2228,20 +2293,47 @@ def retain_card_rows(text, current, previous, msg):
     if old is None:
         old_time = (previous or {}).get('time') or msg.get('edit_date') or msg.get('date')
         old = {key:[line,old_time] for key,line in legacy_rows(msg).items()}
-    kept = {}
-    for key, (line, when) in old.items():
-        if key in records or (key == 'Capitalización en la call' and 'call' in fresh and old.get('call', [None])[0] != fresh.get('call')):
-            continue
-        records[key] = [line, when]
-        kept.setdefault(when, []).append(line)
+    for key, entry in old.items():
+        if key not in records:
+            if key == 'Capitalización en la call' and 'call' in fresh and old.get('call', [None])[0] != fresh['call']:
+                continue
+            records[key] = entry
     current['shown_rows'] = records
-    if kept:
-        blocks = []
-        for when, lines in kept.items():
-            date = datetime.fromtimestamp(when, timezone.utc).strftime('%d/%m %H:%M UTC') if when else 'consulta anterior'
-            blocks.extend([f'📌 <b>Datos anteriores · {date}</b>', *lines])
-        text = text.replace('📝 <b>CA</b>', '\n'.join(blocks) + '\n📝 <b>CA</b>', 1)
-    return text
+    if len(records) == len(fresh):
+        return text
+
+    def row(*keys):
+        # Prefer an observation from this refresh over an older variant of the same field.
+        for source in (fresh, records):
+            for key in keys:
+                if key in source:
+                    return records[key][0]
+        return ''
+
+    lines = text.splitlines()[:2]
+    if text.splitlines()[2:3] and text.splitlines()[2].startswith('Mercado temporalmente'):
+        lines.append(text.splitlines()[2])
+    stats = [row('Capitalización', 'Valoración diluida (FDV)'), row('Precio actual'),
+             row('Capitalización al ATH'), row('Precio ATH'), row('Desde el ATH'),
+             row('Supply total'), row('Liquidez'), row('Volumen 24 h'),
+             ' · '.join(filter(None, (row('5 min'), row('1 hora')))),
+             row('24 horas'), row('Compras / Ventas 24 h'), row('Holders')]
+    lines += section('📊 <b>TOKEN STATS</b>', stats, branches=True)
+    activity = 'ACTIVIDAD DEL TOKEN' if current.get('source') == 'DexPaprika' else 'ACTIVIDAD DEL PAR'
+    lines += section(f'⚡ <b>{activity}</b>', [row('Liquidez / MC'), row('Volumen / liquidez 24 h')], branches=True)
+    lines += section('👥 <b>DISTRIBUCIÓN Y DEV</b>', [
+        row('Top 10'), row('Mayor holder'), row('🎯 Snipers actuales', '🎯 Snipers actuales (parcial)', 'Snipers actuales'),
+        row('Bundled', 'Bundled (parcial)'), row('Equipo'), row('Par'), row('DEV'), row('Ventas del DEV')], branches=True)
+    lines.append(row('🦉 DEX pagado'))
+    links = [entry[0] for key, entry in records.items() if key.startswith('red:')]
+    if links:
+        lines.extend(['🌐 <b>REDES SOCIALES</b>', ' · '.join(links)])
+    if row('call'):
+        lines.append(row('call'))
+        if row('Capitalización en la call'):
+            lines.append('└ ' + row('Capitalización en la call'))
+    lines.append('📝 <b>CA</b>' + text.rsplit('📝 <b>CA</b>', 1)[1])
+    return '\n'.join(filter(None, lines))
 
 
 def comparison_snapshot(mint,pair,fetched,info):
