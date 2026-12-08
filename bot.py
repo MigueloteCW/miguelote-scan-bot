@@ -1309,6 +1309,32 @@ class Scanner:
             self.cache[('orders_pause',)]=time.time()+max(60,error.retry_after)
             return None
 
+    def coin_history_by_contract(self, mint):
+        platform = {'solana':'solana', 'ethereum':'ethereum', 'base':'base',
+                    'bsc':'binance-smart-chain', 'arbitrum':'arbitrum-one',
+                    'polygon':'polygon-pos', 'avalanche':'avalanche',
+                    'optimism':'optimistic-ethereum'}.get(self.chain)
+        if not platform or not valid_contract(mint):
+            return {}
+        key = ('coin_history', platform, normalized(mint))
+        hit = self.cache.get(key)
+        if hit and time.time() - hit[0] < (300 if hit[1] else 60):
+            return hit[1]
+        result = {}
+        try:
+            coin = self.transport(f'https://api.coingecko.com/api/v3/coins/{platform}/contract/{mint}', timeout=4)
+            if same_token((coin.get('platforms') or {}).get(platform), mint):
+                market = coin.get('market_data') or {}
+                for field, raw in [('ath_price', (market.get('ath') or {}).get('usd')),
+                                   ('circulating_supply', market.get('circulating_supply'))]:
+                    value = number(raw)
+                    if value is not None and value > 0:
+                        result[field] = value
+        except (DataError, AttributeError, TypeError):
+            pass
+        self.cache[key] = (time.time(), result)
+        return result
+
     def card_inputs(self, mint, pair, refreshing=False):
         info = pair.get('gmgn_info') or {}
         chain = self.chain
@@ -1320,6 +1346,13 @@ class Scanner:
             'bundler_text': (lambda: self.current_tag_holdings(mint, 'bundler'), 'Bundled —'),
             'dev_sell_text': (lambda: self.dev_sell(mint, info), '⚪ Sin verificar'),
         }
+        if not info.get('ath_price') or not info.get('circulating_supply'):
+            jobs['history'] = (lambda: self.coin_history_by_contract(mint), {})
+        stats = info.get('stat') or {}
+        if self.gmgn and any(number(stats.get(k)) is None for k in ('dev_team_hold_rate', 'top_10_holder_rate')):
+            jobs['distribution'] = (lambda: self.gmgn_query('security', mint), {})
+        if chain == 'solana' and number(stats.get('top_10_holder_rate')) is None:
+            jobs['goplus'] = (lambda: self.provider_security('goplus', chain, mint), {})
         if chain == 'solana':
             jobs['token_report'] = (lambda: self.solana_report(mint), {})
         if not refreshing:
@@ -1357,8 +1390,32 @@ class Scanner:
             url = token_image_url(metadata.get('image')) if isinstance(metadata, dict) else None
             if url and url not in logos:
                 logos = [*logos, url]
+        enriched = dict(result.get('gmgn_info') or info)
+        for key, value in results.get('history', {}).items():
+            if (number(enriched.get(key)) or 0) <= 0:
+                enriched[key] = value
+        stat = dict(enriched.get('stat') or {})
+        security = results.get('distribution') or {}
+        if security.get('address') and not same_token(security['address'], mint):
+            security = {}
+        for key in ('top_10_holder_rate', 'dev_team_hold_rate'):
+            share = number(security.get(key))
+            if number(stat.get(key)) is None and share is not None and 0 <= share <= 1:
+                stat[key] = share
+        gp = results.get('goplus') or {}
+        shares = goplus_top_shares(gp)
+        if shares:
+            if number(stat.get('top_10_holder_rate')) is None:
+                stat['top_10_holder_rate'] = sum(shares)
+            if result.get('largest_holder') is None:
+                result['largest_holder'] = max(shares)
+        enriched['stat'] = stat
+        result['gmgn_info'] = enriched
         if same_token(info.get('address'), mint):
-            result['gmgn_holders'] = holder_total(info.get('holder_count'))
+            result['gmgn_holders'] = holder_total(info.get('holder_count')) or holder_total(stat.get('holder_count'))
+        if (result.get('dev_sell_text') == '⚪ Sin verificar' and self.gmgn
+                and not (info.get('dev') or {}).get('creator_address') and (enriched.get('dev') or {}).get('creator_address')):
+            result['dev_sell_text'] = self.dev_sell(mint, enriched)
         return result, logos
 
     def history(self, mint):
@@ -1387,6 +1444,25 @@ def known_flag(value):
     return None
 
 
+def goplus_top_shares(report):
+    holders = report.get('holders')
+    supply = number(report.get('total_supply'))
+    if not isinstance(holders, list) or len(holders) != 10 or not supply or supply <= 0:
+        return []
+    balances = []
+    addresses = set()
+    for entry in holders:
+        if not isinstance(entry, dict):
+            return []
+        address = entry.get('token_account')
+        balance = number(entry.get('balance'))
+        if not valid_address(address) or address in addresses or balance is None or balance < 0:
+            return []
+        addresses.add(address)
+        balances.append(balance)
+    return [balance / supply for balance in balances] if sum(balances) <= supply else []
+
+
 def solana_purchase_screen(report):
     """Only explicit GoPlus signals for the queried mint count as evidence."""
     checks = [
@@ -1413,17 +1489,10 @@ def solana_purchase_screen(report):
             critical.append('GoPlus identifica un programa de transferencias malicioso')
         else:
             warnings.append('Un programa externo interviene en las transferencias')
-    holders = report.get('holders')
-    supply = number(report.get('total_supply'))
-    concentration = None
-    if isinstance(holders, list) and len(holders) == 10 and supply and supply > 0:
-        balances = [number(holder.get('balance')) for holder in holders if isinstance(holder, dict)]
-        addresses = {holder.get('token_account') for holder in holders if isinstance(holder, dict)}
-        if (len(balances) == len(addresses) == 10 and all(isinstance(a, str) and a for a in addresses)
-                and all(b is not None and b >= 0 for b in balances) and sum(balances) <= supply):
-            concentration = 100 * sum(balances) / supply
-            if concentration >= 30:
-                warnings.append(f'Top 10: {concentration:.2f}% del suministro (umbral del bot: 30%). Puede incluir pools.')
+    shares = goplus_top_shares(report)
+    concentration = 100 * sum(shares) if shares else None
+    if concentration is not None and concentration >= 30:
+        warnings.append(f'Top 10: {concentration:.2f}% del suministro (umbral del bot: 30%). Puede incluir pools.')
     if critical:
         verdict = '🔴 Compra desaconsejada por riesgo técnico'
     elif warnings:
@@ -2254,7 +2323,7 @@ def visible_rows(text):
             continue
         for item in line.split(' · '):
             label, sep, value = item.partition(': ')
-            if sep and value:
+            if sep and value and value != '—':
                 key = aliases.get(label, label)
                 if key.startswith('Holders') and key != 'Holders':
                     continue
@@ -2299,7 +2368,10 @@ def retain_card_rows(text, current, previous, msg):
                 continue
             records[key] = entry
     current['shown_rows'] = records
-    if len(records) == len(fresh):
+    required = ('Capitalización al ATH', 'Precio ATH', 'Desde el ATH', 'Holders',
+                'Top 10', 'Mayor holder', '🎯 Snipers actuales', 'Bundled', 'Equipo', 'Ventas del DEV')
+    show_missing = current.get('chain') == 'solana'
+    if len(records) == len(fresh) and (not show_missing or all(k in records for k in required)):
         return text
 
     def row(*keys):
@@ -2308,6 +2380,8 @@ def retain_card_rows(text, current, previous, msg):
             for key in keys:
                 if key in source:
                     return records[key][0]
+        if show_missing and keys[0] in required:
+            return f'{keys[0]}: —'
         return ''
 
     lines = text.splitlines()[:2]
@@ -2322,7 +2396,7 @@ def retain_card_rows(text, current, previous, msg):
     activity = 'ACTIVIDAD DEL TOKEN' if current.get('source') == 'DexPaprika' else 'ACTIVIDAD DEL PAR'
     lines += section(f'⚡ <b>{activity}</b>', [row('Liquidez / MC'), row('Volumen / liquidez 24 h')], branches=True)
     lines += section('👥 <b>DISTRIBUCIÓN Y DEV</b>', [
-        row('Top 10'), row('Mayor holder'), row('🎯 Snipers actuales', '🎯 Snipers actuales (parcial)', 'Snipers actuales'),
+        row('Top 10'), row('Mayor holder'), row('🎯 Snipers actuales', '🎯 Snipers actuales (parcial)', 'Snipers actuales', '🎯 Snipers'),
         row('Bundled', 'Bundled (parcial)'), row('Equipo'), row('Par'), row('DEV'), row('Ventas del DEV')], branches=True)
     lines.append(row('🦉 DEX pagado'))
     links = [entry[0] for key, entry in records.items() if key.startswith('red:')]
@@ -2525,7 +2599,7 @@ def sources_text(pair, fetched, gmgn_note=''):
              'Con GMGN: MC = precio × suministro circulante; FDV = precio × suministro total. Con DexScreener: valores reportados, sin sustituir MC por FDV.',
              'Precio y actividad: GMGN. Variaciones calculadas con sus precios al inicio de cada período. Liquidez del pool principal indicado por GMGN.',
              'Holders, Top 10 y etiquetas sniper: GMGN cuando está disponible. Una etiqueta no prueba que sea un bot.',
-             'ATH de precio: reportado por GMGN. MC al precio ATH marcado ≈ es una estimación con suministro circulante actual, no el MC histórico. Snipers: suma de participaciones de holders etiquetados por GMGN, consulta limitada a 100 carteras; una lista de 100 es parcial.',
+             'ATH de precio: reportado por GMGN o, si está disponible para el mismo contrato, CoinGecko. MC al precio ATH marcado ≈ es una estimación con suministro circulante actual, no el MC histórico. Snipers: suma de participaciones de holders etiquetados por GMGN, consulta limitada a 100 carteras; una lista de 100 es parcial.',
              'Compras / Ventas: cantidad de operaciones en 24 horas, no dólares ni personas únicas. Actividad del par: LIQ/MC = liquidez / capitalización × 100; VOL/LIQ = volumen 24h / liquidez. Boosts DEX: promociones activas según DexScreener, solo para el mismo pool y red; son promoción, no garantía de calidad. Son relaciones descriptivas, no medidas de seguridad.',
              'DEV SELL: cartera creadora identificada por GMGN. Sí indica estado sell en token info o una venta del token en su historial de actividad. No detectado indica que la consulta filtrada por ventas devuelve una lista vacía sin más páginas; no certifica que nunca vendió ni cubre otras carteras del equipo, transferencias o ventas fuera del historial del proveedor. No es una valoración de seguridad. Sin verificar significa que faltan datos o no se pudo consultar.',
              'Desde la consulta anterior compara la última ficha enviada o editada con éxito en ese mensaje. Si el servidor pierde el registro local, la comparación comienza en la siguiente actualización. Cambios de proveedor o pool se muestran como — para no mezclar referencias.',
@@ -3188,7 +3262,7 @@ def main():
     parser.add_argument('--chain', default='solana', help='Red para --scan: solana, ethereum, base, bsc…')
     args = parser.parse_args()
     store = Store(os.environ.get('BOT_DB', 'veraz.sqlite3'))
-    scanner = Scanner(store, gmgn=os.environ.get('ENABLE_GMGN') == '1')
+    scanner = Scanner(store, gmgn=os.environ.get('ENABLE_GMGN', '1' if os.environ.get('GMGN_API_KEY') else '0') == '1')
     if args.scan:
         if not valid_contract(args.scan):
             parser.exit(1, 'Contrato no válido.\n')
