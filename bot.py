@@ -1350,15 +1350,8 @@ class Scanner:
             url = token_image_url(metadata.get('image')) if isinstance(metadata, dict) else None
             if url and url not in logos:
                 logos = [*logos, url]
-        counts = {}
-        if info.get('address') and same_token(info['address'], mint):
-            count = holder_total(info.get('holder_count'))
-            if count is not None:
-                counts['GMGN'] = count
-        count = holder_total(report.get('totalHolders'))
-        if count is not None and report.get('mint') == mint:
-            counts['RugCheck'] = count
-        result['holder_totals'] = counts
+        if same_token(info.get('address'), mint):
+            result['gmgn_holders'] = holder_total(info.get('holder_count'))
         return result, logos
 
     def history(self, mint):
@@ -2176,11 +2169,86 @@ def activity_lines(pair):
     ], branches=True)
 
 
+def visible_rows(text):
+    """Index visible data individually so a partial response cannot erase another field."""
+    rows = {}
+    aliases = {'MC':'Capitalización', 'MC al ATH':'Capitalización al ATH', 'Precio':'Precio actual',
+               'Supply':'Supply total', 'C / V 24 h':'Compras / Ventas 24 h',
+               'Vol / Liq 24 h':'Volumen / liquidez 24 h', 'Liq / MC':'Liquidez / MC',
+               'Snipers':'Snipers actuales'}
+    for line in text.splitlines():
+        line = line.lstrip('├└ ')
+        if line.startswith(('📝', '🔄', '<i>', '📌')):
+            continue
+        if '<a href=' in line:
+            for link in re.finditer(r'<a href="[^"]+">([^<]+)</a>', line):
+                rows['red:' + link[1]] = link[0]
+            continue
+        if line.startswith('📣'):
+            rows['call'] = line
+            continue
+        for item in line.split(' · '):
+            label, sep, value = item.partition(': ')
+            if sep and value:
+                key = aliases.get(label, label)
+                if key.startswith('Holders') and key != 'Holders':
+                    continue
+                rows[key] = item
+    return rows
+
+
+def legacy_rows(msg):
+    body = msg.get('caption') or msg.get('text') or ''
+    raw = body.encode('utf-16-le')
+    entities = msg.get('caption_entities') or msg.get('entities') or []
+    cursor = 0
+    parts = []
+    for entity in sorted(entities, key=lambda e:e.get('offset', 0)):
+        if entity.get('type') != 'text_link':
+            continue
+        start = entity['offset'] * 2
+        end = start + entity['length'] * 2
+        if start < cursor or end > len(raw):
+            continue
+        label = raw[start:end].decode('utf-16-le')
+        parts.extend((html.escape(raw[cursor:start].decode('utf-16-le')),
+                      safe_link(label, entity.get('url')) or html.escape(label)))
+        cursor = end
+    parts.append(html.escape(raw[cursor:].decode('utf-16-le')))
+    rows = visible_rows(''.join(parts))
+    # Earlier cards may have used RugCheck even when no source was printed.
+    rows.pop('Holders', None)
+    return rows
+
+
+def retain_card_rows(text, current, previous, msg):
+    fresh = visible_rows(text)
+    records = {key:[line,current['time']] for key,line in fresh.items()}
+    old = previous.get('shown_rows') if previous else None
+    if old is None:
+        old_time = (previous or {}).get('time') or msg.get('edit_date') or msg.get('date')
+        old = {key:[line,old_time] for key,line in legacy_rows(msg).items()}
+    kept = {}
+    for key, (line, when) in old.items():
+        if key in records or (key == 'Capitalización en la call' and 'call' in fresh and old.get('call', [None])[0] != fresh.get('call')):
+            continue
+        records[key] = [line, when]
+        kept.setdefault(when, []).append(line)
+    current['shown_rows'] = records
+    if kept:
+        blocks = []
+        for when, lines in kept.items():
+            date = datetime.fromtimestamp(when, timezone.utc).strftime('%d/%m %H:%M UTC') if when else 'consulta anterior'
+            blocks.extend([f'📌 <b>Datos anteriores · {date}</b>', *lines])
+        text = text.replace('📝 <b>CA</b>', '\n'.join(blocks) + '\n📝 <b>CA</b>', 1)
+    return text
+
+
 def comparison_snapshot(mint,pair,fetched,info):
     return {'mint':mint,'chain':pair.get('chainId'),'source':pair.get('source'),
             'pool':pair.get('pairAddress'),'time':fetched,'price':number(pair.get('priceUsd')),
             'liquidity':number((pair.get('liquidity') or {}).get('usd')),
-            'holders':number(info.get('holder_count')),
+            'holders':pair.get('gmgn_holders'),
             'top10':number((info.get('stat') or {}).get('top_10_holder_rate'))}
 
 
@@ -2318,14 +2386,9 @@ def card(mint, pair, fetched, info=None):
               for side in ('buys', 'sells')]
     if '—' not in counts:
         stats.append(metric('Compras / Ventas 24 h', ' / '.join(counts)))
-    totals = pair.get('holder_totals', {})
-    if totals:
-        if len(set(totals.values())) == 1:
-            count = next(iter(totals.values()))
-            stats.append(metric('Holders (' + ' y '.join(totals) + ')', f'{count:,}'.replace(',', '.')))
-        else:
-            stats.append('Holders: ' + ' · '.join(f'{name} <b>{value:,}</b>'.replace(',', '.')
-                                                   for name, value in totals.items()))
+    holders = holder_total(pair.get('gmgn_holders'))
+    if holders is not None:
+        stats.append(metric('Holders', f'{holders:,}'.replace(',', '.')))
     lines += section('📊 <b>TOKEN STATS</b>', stats, branches=True)
     liq = number((pair.get('liquidity') or {}).get('usd'))
     volume = number((pair.get('volume') or {}).get('h24'))
@@ -2919,6 +2982,10 @@ class Bot:
                     last_call = self.scanner.store.last_call(call_key)
                     pair = dict(pair, last_call=last_call)
                 text=card(arg,pair,fetched,info)
+                previous = self.scanner.store.card_snapshot(chat, msg['message_id']) if refreshing else None
+                if previous and (previous.get('chain'),previous.get('mint')) != (chain,arg):
+                    previous = None
+                text = retain_card_rows(text, current, previous, msg if refreshing else {})
                 markup=self.network_keyboard(chat,arg,pair,user)
                 if refreshing:
                     result=self.edit_card(msg,text,markup)
