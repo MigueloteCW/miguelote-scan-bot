@@ -942,6 +942,26 @@ class Scanner:
             pass
         return pair, rows, time.time()
 
+    def pump_market(self, mint):
+        if time.time() < self.cache.get(('pump_pause',), 0):
+            raise DataError('Pump.fun en pausa temporal.')
+        try:
+            coin = self.transport('https://frontend-api-v3.pump.fun/coins-v2/' + mint, timeout=4)
+        except RateLimitError as error:
+            self.cache[('pump_pause',)] = time.time() + max(1, error.retry_after)
+            raise
+        if not isinstance(coin, dict) or coin.get('mint') != mint:
+            raise DataError('Pump.fun no confirmó el contrato.')
+        pool = coin.get('pump_swap_pool') or coin.get('raydium_pool')
+        pair = {'chainId':'solana', 'source':'Pump.fun', 'dexId':'Pump.fun',
+                'pairAddress':pool if valid_address(pool) else None,
+                'baseToken':{'address':mint, 'name':coin.get('name'), 'symbol':coin.get('symbol')},
+                'marketCap':number(coin.get('usd_market_cap')),
+                'gmgn_info':{'logo':token_image_url(coin.get('image_uri')),
+                             'dev':{'creator_address':coin.get('creator')}},
+                'project_metadata':coin}
+        return pair, [pair], time.time()
+
     def market(self, mint):
         try:
             return self.gmgn_market(mint)
@@ -968,9 +988,20 @@ class Scanner:
                 pass
             if self.chain == 'solana' and valid_address(mint):
                 try:
+                    return self.pump_market(mint)
+                except DataError:
+                    pass
+                try:
                     return self.raydium_market(mint)
                 except DataError as raydium_error:
                     print(f'Raydium {mint}: {raydium_error}', flush=True)
+                report = self.solana_report(mint)
+                if report:
+                    meta = report.get('tokenMeta') or {}
+                    pair = {'chainId':'solana', 'source':'RugCheck', 'partial_market':True,
+                            'baseToken':{'address':mint, 'name':meta.get('name'), 'symbol':meta.get('symbol')},
+                            'gmgn_info':{}}
+                    return pair, [pair], time.time()
             raise DataError('No se pudo obtener el mercado de este contrato en '+self.chain+'. Los proveedores no responden o no tienen cobertura. Reinténtalo más tarde.') from None
 
     def enrich_activity(self,mint,pair):
@@ -1283,9 +1314,7 @@ class Scanner:
             'dev_sell_text': (lambda: self.dev_sell(mint, info), '⚪ Sin verificar'),
         }
         if chain == 'solana':
-            if (pair.get('source') != 'GMGN' or number(info.get('total_supply')) is None
-                    or number(info.get('holder_count')) is None):
-                jobs['token_report'] = (lambda: self.solana_report(mint), {})
+            jobs['token_report'] = (lambda: self.solana_report(mint), {})
         if not refreshing:
             jobs['images'] = (lambda: self.rank_images(self.images(mint, info))[0], [])
         results = {}
@@ -1310,9 +1339,6 @@ class Scanner:
             if supply is not None and supply >= 0 and type(decimals) is int and 0 <= decimals <= 255:
                 if number(enriched.get('total_supply')) is None:
                     enriched['total_supply'] = supply / 10 ** decimals
-            holders = report.get('totalHolders')
-            if type(holders) is int and holders > 0 and number(enriched.get('holder_count')) is None:
-                enriched['holder_count'] = holders
             dev = dict(enriched.get('dev') or {})
             if not dev.get('creator_address') and valid_address(report.get('creator')):
                 dev['creator_address'] = report['creator']
@@ -1320,10 +1346,19 @@ class Scanner:
             result['gmgn_info'] = enriched
             metadata = report.get('fileMeta') or {}
             if isinstance(metadata, dict):
-                result['project_metadata'] = metadata
+                result['project_metadata'] = {**(result.get('project_metadata') or {}), **metadata}
             url = token_image_url(metadata.get('image')) if isinstance(metadata, dict) else None
             if url and url not in logos:
                 logos = [*logos, url]
+        counts = {}
+        if info.get('address') and same_token(info['address'], mint):
+            count = holder_total(info.get('holder_count'))
+            if count is not None:
+                counts['GMGN'] = count
+        count = holder_total(report.get('totalHolders'))
+        if count is not None and report.get('mint') == mint:
+            counts['RugCheck'] = count
+        result['holder_totals'] = counts
         return result, logos
 
     def history(self, mint):
@@ -1488,6 +1523,14 @@ def security_assessment(chain,sources,market=None):
     else:verdict='SIN ALERTAS CRÍTICAS DETECTADAS'
     return {'score':score,'verdict':verdict,'flags':[name for name,_ in flags],
             'coverage':'parcial' if evidence<5 or len(sources)<2 else 'múltiples fuentes'}
+
+
+def holder_total(value):
+    if type(value) is int and value > 0:
+        return value
+    if isinstance(value, str) and re.fullmatch(r'[0-9]{1,18}', value) and int(value) > 0:
+        return int(value)
+    return None
 
 
 def largest_holder(data):
@@ -2241,6 +2284,8 @@ def card(mint, pair, fetched, info=None):
         if pool_age != '—':
             network.append('Par ' + pool_age)
     lines = [f'<b>{name} (${symbol})</b>', ' · '.join(network)]
+    if pair.get('partial_market'):
+        lines.append('Mercado temporalmente sin cotización · Datos del token: RugCheck')
     cap = number(pair.get('marketCap'))
     valuation = metric('Capitalización', compact(cap, True)) if cap and cap > 0 else ''
     if not valuation:
@@ -2273,7 +2318,14 @@ def card(mint, pair, fetched, info=None):
               for side in ('buys', 'sells')]
     if '—' not in counts:
         stats.append(metric('Compras / Ventas 24 h', ' / '.join(counts)))
-    stats.append(metric('Holders', compact(info.get('holder_count'))))
+    totals = pair.get('holder_totals', {})
+    if totals:
+        if len(set(totals.values())) == 1:
+            count = next(iter(totals.values()))
+            stats.append(metric('Holders (' + ' y '.join(totals) + ')', f'{count:,}'.replace(',', '.')))
+        else:
+            stats.append('Holders: ' + ' · '.join(f'{name} <b>{value:,}</b>'.replace(',', '.')
+                                                   for name, value in totals.items()))
     lines += section('📊 <b>TOKEN STATS</b>', stats, branches=True)
     liq = number((pair.get('liquidity') or {}).get('usd'))
     volume = number((pair.get('volume') or {}).get('h24'))
@@ -2851,6 +2903,9 @@ class Bot:
         try:
             if action == 'scan':
                 pair, _, fetched = (self.scanner.refresh_market(arg) if refreshing or claimed else self.scanner.market(arg))
+                if refreshing and pair.get('partial_market'):
+                    self.callback_notice(callback, 'Mercado sin cotización. Se conserva la ficha anterior.')
+                    return
                 pair, logos = self.scanner.card_inputs(arg, pair, refreshing)
                 if claimed:
                     cap = number(pair.get('marketCap'))
