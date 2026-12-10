@@ -900,11 +900,9 @@ class Scanner:
 
     def refresh_market(self,mint):
         for key in list(self.cache):
-            if len(key)>=3 and (key[0]=='gmgn' or key[:2] in (('aser','signals'),('aser','coin'))) and key[-1]==normalized(mint):
+            if (key[:3] == ('gmgn', self.chain, 'info') or key[:2] in (('aser','signals'),('aser','coin'))) and key[-1]==normalized(mint):
                 self.cache.pop(key,None)
-        for key in list(self.gmgn_neg):
-            if key[-1]==normalized(mint):
-                self.gmgn_neg.pop(key,None)
+        # Respect per-endpoint cooldowns on repeated refreshes.
         self.cache.pop(('dex',normalized(mint)),None)
         self.cache.pop(('gecko_market',self.chain,normalized(mint)),None)
         return self.market(mint)
@@ -1146,7 +1144,7 @@ class Scanner:
         if command in ('sniper_holders','bundler_holders'):
             args += ['--tag', 'sniper' if command=='sniper_holders' else 'bundler', '--limit', '100', '--order-by', 'amount_percentage', '--direction', 'desc']
         if command == 'holders':
-            args += ['--limit', '10', '--order-by', 'amount_percentage', '--direction', 'desc']
+            args += ['--limit', '100', '--order-by', 'amount_percentage', '--direction', 'desc']
         with self.gmgn_lock:
             delay = 1.1 - (time.monotonic() - self.cache.get(('gmgn_last',), 0))
             if delay > 0:
@@ -1210,7 +1208,7 @@ class Scanner:
             token=row.get('token') or {}
             if isinstance(token,dict) and same_token(token.get('address'),mint) and (row.get('event_type') or row.get('type'))=='sell' and row.get('tx_hash'):
                 return '🔴 Sí'
-        if not rows and 'next' in data and data['next'] in (None,''):
+        if not rows and data.get('next') in (None,''):
             return '🟢 No detectado'
         return '⚪ Sin verificar'
 
@@ -1348,7 +1346,7 @@ class Scanner:
         if total > 1.000001:
             raise DataError('Porcentajes sniper inconsistentes.')
         label = 'Snipers' if tag=='sniper' else 'Bundled'
-        if len(rows)>=100: label += ' (parcial)'
+        if len(rows)>=100 or data.get('next'): label += ' (parcial)'
         return f'🎯 {label}: {fmt(total, ratio=True)}'
 
     def dex_paid(self, chain, mint):
@@ -1433,7 +1431,7 @@ class Scanner:
         jobs.update({
             'activity': (lambda: self.enrich_activity(mint, pair), dict(pair)),
             'dex_paid': (lambda: self.dex_paid(chain,mint), None),
-            'largest_holder': (lambda: largest_holder(self.gmgn_query('holders', mint)), None),
+            'holder_sample': (lambda: self.gmgn_query('holders', mint), {}),
             'sniper_text': (lambda: self.current_snipers(mint), '🎯 Snipers —'),
             'bundler_text': (lambda: self.current_tag_holdings(mint, 'bundler'), 'Bundled —'),
             'dev_sell_text': (sales, '⚪ Sin verificar'),
@@ -1471,7 +1469,9 @@ class Scanner:
             value = number(lookup.get(source))
             if (number(result.get(field)) or 0) <= 0 and value and value > 0:
                 result[field] = value
-        result.update({key: results[key] for key in ('sniper_text', 'bundler_text', 'dev_sell_text', 'largest_holder')})
+        result.update({key: results[key] for key in ('sniper_text', 'bundler_text', 'dev_sell_text')})
+        sample = results['holder_sample'] or {}
+        result['largest_holder'] = largest_holder(sample)
         result['dex_paid'] = results['dex_paid']
         logos = results.get('images', [])
         if not refreshing and not logos:
@@ -1526,6 +1526,16 @@ class Scanner:
             result['gmgn_holders'] = holder_total(info.get('holder_count')) or holder_total(stat.get('holder_count'))
         if not result.get('gmgn_holders'):
             result['gmgn_holders'] = holder_total(lookup.get('holder_count'))
+        supplement_wallet_data(result, sample, enriched)
+        def tag_status(value):
+            if '%' not in (value or ''):
+                return 'sin confirmar'
+            return 'parcial' if '(parcial)' in value else 'recibido'
+        self.last_distribution = (
+            f"Snipers · {tag_status(result.get('sniper_text'))}\n"
+            f"Bundled · {tag_status(result.get('bundler_text'))}\n"
+            f"Ventas DEV · {result.get('dev_sell_text') or 'sin confirmar'}"
+        )
         return result, logos
 
     def history(self, mint):
@@ -1768,6 +1778,39 @@ def holder_total(value):
     if isinstance(value, str) and re.fullmatch(r'[0-9]{1,18}', value) and int(value) > 0:
         return int(value)
     return None
+
+
+def supplement_wallet_data(pair, sample, info):
+    """Use only token-specific tags. A subset gives a lower bound, never an inferred zero."""
+    rows = sample.get('list')
+    if not isinstance(rows, list):
+        return
+    creator = (info.get('dev') or {}).get('creator_address')
+    totals = {'sniper': 0.0, 'bundler': 0.0}
+    seen = set()
+    for row in rows:
+        if not isinstance(row, dict) or not valid_contract(row.get('address')):
+            continue
+        address = normalized(row['address'])
+        if same_token(address, creator):
+            sells = number(row.get('sell_tx_count_cur'))
+            if sells is not None and sells >= 1 and sells.is_integer():
+                pair['dev_sell_text'] = '🔴 Sí'
+        tags = row.get('maker_token_tags')
+        share = number(row.get('amount_percentage'))
+        if address in seen or not isinstance(tags, list) or share is None or not 0 <= share <= 1:
+            continue
+        seen.add(address)
+        for tag in totals:
+            if tag in tags:
+                totals[tag] += share
+    for tag, key, label in [('sniper', 'sniper_text', 'Snipers'), ('bundler', 'bundler_text', 'Bundled')]:
+        if '%' in (pair.get(key) or '') or not 0 < totals[tag] <= 1:
+            continue
+        # Round down so a displayed lower bound never exceeds the observation.
+        pct = math.floor(totals[tag] * 10000) / 100
+        if pct > 0:
+            pair[key] = f'{label} (parcial): ≥ {pct:.2f}%'
 
 
 def largest_holder(data):
@@ -2474,6 +2517,10 @@ def retain_card_rows(text, current, previous, msg):
         old = {key:[line,old_time] for key,line in legacy_rows(msg).items()}
     for key, entry in old.items():
         if key not in records:
+            if key.startswith(('🎯 Snipers', 'Snipers actuales', 'Bundled')):
+                prefix = ('Bundled',) if key.startswith('Bundled') else ('🎯 Snipers', 'Snipers actuales')
+                if any(new.startswith(prefix) for new in fresh):
+                    continue
             if key == 'Capitalización en la call' and 'call' in fresh and old.get('call', [None])[0] != fresh['call']:
                 continue
             records[key] = entry
@@ -2827,6 +2874,7 @@ class Bot:
         self.token, self.scanner = token, scanner
         self.allowed = allowed or set()
         self.last_request = {}
+        self.last_checks = {}
         self.username = None
         self.lock = threading.RLock()
         self.callback_lock = threading.Lock()
@@ -3182,7 +3230,8 @@ class Bot:
                 status = 'Límite de consultas. Reintento tras la pausa.'
             else:
                 status = getattr(self.scanner, 'gmgn_status', 'Activo. Consulta un contrato para comprobar la respuesta.')
-            return self.send(chat, '<b>Miguelote Scan · revisión QGLOW</b>\nGMGN · ' + esc(status, 150))
+            return self.send(chat, '<b>Miguelote Scan · revisión STANK</b>\nGMGN · ' + esc(status, 150)
+                             + self.last_checks.get(chat, ''))
         if action in ('start', 'help'):
             return self.send(chat, HELP)
         if action in ('chart', 'settings'):
@@ -3265,6 +3314,7 @@ class Bot:
                 if refreshing and pair.get('partial_market'):
                     self.callback_notice(callback, 'Mercado sin cotización. Se conserva la ficha anterior.')
                     return
+                self.scanner.last_distribution = ''
                 try:
                     pair, logos = self.scanner.card_inputs(arg, pair, refreshing)
                 except (DataError, ValueError, TypeError, KeyError, AttributeError) as error:
@@ -3282,6 +3332,8 @@ class Bot:
                 if group:
                     last_call = self.scanner.store.last_call(call_key)
                     pair = dict(pair, last_call=last_call)
+                if not group and self.scanner.last_distribution:
+                    self.last_checks[chat] = '\n' + esc(arg, 70) + '\n' + self.scanner.last_distribution
                 text=card(arg,pair,fetched,info)
                 previous = self.scanner.store.card_snapshot(chat, msg['message_id']) if refreshing else None
                 if previous and (previous.get('chain'),previous.get('mint')) != (chain,arg):
