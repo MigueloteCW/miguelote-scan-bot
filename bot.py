@@ -19,7 +19,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from decimal import Decimal
 from email.utils import parsedate_to_datetime
@@ -323,12 +323,52 @@ class Scanner:
         self.gmgn_blocked_until = 0
         self.gmgn_neg = {}        # consultas auxiliares fallidas: (clave) -> instante
         self.gmgn_aux_fails = 0   # fallos auxiliares consecutivos
-        self.chain = "solana"
+        self._chain = "solana"
+        self._task = threading.local()
+        self._optional_pool = ThreadPoolExecutor(max_workers=12, thread_name_prefix='scan')
+        self.optional_timeout = 14.0 if gmgn else 8.0
         self.dex_lock = threading.RLock()
         self.gmgn_lock = threading.RLock()
         self.native_lock = threading.Lock()
         self.native_index = {}
         self.native_refresh = 0
+
+    @property
+    def chain(self):
+        return getattr(self._task, 'chain', self._chain)
+
+    @chain.setter
+    def chain(self, value):
+        self._chain = value
+
+    def _run_optional(self, chain, deadline, work):
+        # A delayed task must never read the next request's network.
+        self._task.chain = chain
+        self._task.deadline = deadline
+        try:
+            if time.monotonic() >= deadline:
+                raise DataError('Consulta opcional caducada.')
+            return work()
+        finally:
+            del self._task.chain, self._task.deadline
+
+    def optional_results(self, jobs):
+        deadline = time.monotonic() + self.optional_timeout
+        pending = {self._optional_pool.submit(self._run_optional, self.chain, deadline, fn): name
+                   for name, (fn, _) in jobs.items()}
+        results = {name: default for name, (_, default) in jobs.items()}
+        done, slow = wait(pending, timeout=max(0, deadline - time.monotonic()))
+        for future in slow:
+            future.cancel()
+        if slow:
+            print('Tiempo agotado en ' + ', '.join(sorted(pending[f] for f in slow)), flush=True)
+        for future in done:
+            name = pending[future]
+            try:
+                results[name] = future.result()
+            except Exception as error:
+                print(f'Consulta opcional {name}: {type(error).__name__}', flush=True)
+        return results
 
     def prune(self, max_age=3600, limit=1500):
         """Acota la caché en memoria: descarta entradas antiguas cuando crece demasiado."""
@@ -967,6 +1007,8 @@ class Scanner:
             return self.gmgn_market(mint)
         except DataError as error:
             gmgn_error = str(error)
+            self.gmgn_status = gmgn_error[:140]
+            print('Mercado de reserva: ' + self.gmgn_status, flush=True)
         try:
             rows=[p for p in self.dex_pairs(mint) if p['chainId']==self.chain]
             if rows:
@@ -1014,6 +1056,12 @@ class Scanner:
             if matches:
                 row=matches[0]
                 result['activity_extra']={k:row.get(k) for k in ('txns','boosts','pairCreatedAt','info')}
+                for field, key in [('liquidity','usd'), ('volume','h24')]:
+                    value = number((row.get(field) or {}).get(key))
+                    if number((result.get(field) or {}).get(key)) is None and value is not None:
+                        result[field] = {**(result.get(field) or {}), key:value}
+                if not number(result.get('priceUsd')) and (number(row.get('priceUsd')) or 0) > 0:
+                    result['priceUsd'] = row['priceUsd']
                 for key in ('marketCap', 'fdv'):
                     if (number(result.get(key)) or 0) <= 0 and (number(row.get(key)) or 0) > 0:
                         result[key] = row[key]
@@ -1039,7 +1087,8 @@ class Scanner:
         info = self.gmgn_query('info', mint)
         if not same_token(info.get('address'), mint):
             raise DataError('GMGN no confirmó el contrato solicitado.')
-        price = info.get('price') if isinstance(info.get('price'), dict) else {}
+        self.gmgn_status = 'Consulta de token correcta.'
+        price = info.get('price') if isinstance(info.get('price'), dict) else {'price': info.get('price')}
         pool = info.get('pool') if isinstance(info.get('pool'), dict) else {}
         current = number(price.get('price'))
         def product(supply):
@@ -1065,8 +1114,13 @@ class Scanner:
     def gmgn_query(self, command, mint, wallet=None):
         # CLI processes are CPU-heavy on small instances: keep GMGN serialized.
         # Independent HTTP providers still run concurrently.
-        with self.gmgn_lock:
+        deadline = getattr(self._task, 'deadline', time.monotonic() + 8)
+        if not self.gmgn_lock.acquire(timeout=max(0, deadline - time.monotonic())):
+            raise DataError('GMGN ocupado.')
+        try:
             return self._gmgn_query(command, mint, wallet)
+        finally:
+            self.gmgn_lock.release()
 
     def _gmgn_query(self, command, mint, wallet=None):
         if not valid_contract(mint) or self.chain not in GMGN_CHAINS:
@@ -1084,6 +1138,9 @@ class Scanner:
         if not shutil.which('gmgn-cli'):
             raise DataError('Falta instalar gmgn-cli en el equipo del bot.')
         args = ['gmgn-cli', 'token', 'holders' if command in ('sniper_holders','bundler_holders') else command, '--chain', GMGN_CHAINS[self.chain], '--address', mint, '--raw']
+        if command == 'search':
+            args = ['gmgn-cli', 'market', 'search', '--chain', GMGN_CHAINS[self.chain],
+                    '--query', mint, '--raw']
         if command=='dev_sales':
             args=['gmgn-cli','portfolio','activity','--chain',GMGN_CHAINS[self.chain],'--wallet',wallet,'--token',mint,'--type','sell','--limit','1','--raw']
         if command in ('sniper_holders','bundler_holders'):
@@ -1106,14 +1163,19 @@ class Scanner:
             # A token/endpoint failure must not disable unrelated tokens and endpoints.
             raise DataError(message) from None
 
+        remaining = getattr(self._task, 'deadline', time.monotonic() + 7) - time.monotonic()
+        if remaining < 0.5:
+            raise DataError('Consulta GMGN aplazada.')
         try:
-            proc = subprocess.run(args, capture_output=True, text=True, timeout=25, check=False)
+            proc = subprocess.run(args, capture_output=True, text=True, timeout=min(7, remaining), check=False)
         except subprocess.TimeoutExpired:
-            fail('GMGN superó el tiempo de espera de 25 segundos.')
+            fail('GMGN superó el tiempo de espera.')
         except (OSError, ValueError):
             fail('No se pudo ejecutar la consulta de GMGN.')
         if proc.returncode:
             report = (proc.stderr or '') + ' ' + (proc.stdout or '')[:500]
+            if re.search(r'401|403|unauthorized|invalid.api.key|missing.api.key', report, re.I):
+                fail('GMGN rechazó la autenticación. Comprueba la clave y los permisos.')
             fail('GMGN no devolvió datos: revisa clave, permisos y cuota gratuita.',
                  limited=bool(re.search(r'429|rate.?limit|too many|quota', report, re.I)))
         try:
@@ -1335,20 +1397,49 @@ class Scanner:
         self.cache[key] = (time.time(), result)
         return result
 
+    def gmgn_lookup(self, mint):
+        data = self.gmgn_query('search', mint)
+        for coin in data.get('coins') or []:
+            if (isinstance(coin, dict) and same_token(coin.get('address'), mint)
+                    and coin.get('chain') in (self.chain, GMGN_CHAINS.get(self.chain))):
+                return coin
+        return {}
+
+    def additional_pool(self, mint, pair):
+        rows = self.gecko_market(mint)[1]
+        return next((row for row in rows if row.get('chainId') == self.chain
+                     and same_token(row.get('pairAddress'), pair.get('pairAddress'))
+                     and same_token((row.get('baseToken') or {}).get('address'), mint)), {})
+
     def card_inputs(self, mint, pair, refreshing=False):
         info = pair.get('gmgn_info') or {}
         chain = self.chain
-        jobs = {
+        def sales():
+            if chain == 'solana' and self.gmgn and not (info.get('dev') or {}).get('creator_address'):
+                creator = self.solana_report(mint).get('creator')
+                if valid_address(creator):
+                    return self.dev_sell(mint, {'dev': {'creator_address': creator}})
+            return self.dev_sell(mint, info)
+
+        jobs = {}
+        stats = info.get('stat') or {}
+        if self.gmgn and not (holder_total(info.get('holder_count')) or holder_total(stats.get('holder_count'))):
+            jobs['lookup'] = (lambda: self.gmgn_lookup(mint), {})
+        if (pair.get('pairAddress') and pair.get('source') != 'GeckoTerminal'
+                and any(number((pair.get('priceChange') or {}).get(period)) is None for period in ('m5', 'h1'))):
+            jobs['gecko_pool'] = (lambda: self.additional_pool(mint, pair), {})
+        if chain == 'solana' and mint.endswith('pump') and not project_urls(info, pair):
+            jobs['pump_meta'] = (lambda: self.pump_market(mint)[0]['project_metadata'], {})
+        jobs.update({
             'activity': (lambda: self.enrich_activity(mint, pair), dict(pair)),
             'dex_paid': (lambda: self.dex_paid(chain,mint), None),
             'largest_holder': (lambda: largest_holder(self.gmgn_query('holders', mint)), None),
             'sniper_text': (lambda: self.current_snipers(mint), '🎯 Snipers —'),
             'bundler_text': (lambda: self.current_tag_holdings(mint, 'bundler'), 'Bundled —'),
-            'dev_sell_text': (lambda: self.dev_sell(mint, info), '⚪ Sin verificar'),
-        }
+            'dev_sell_text': (sales, '⚪ Sin verificar'),
+        })
         if not info.get('ath_price') or not info.get('circulating_supply'):
             jobs['history'] = (lambda: self.coin_history_by_contract(mint), {})
-        stats = info.get('stat') or {}
         if self.gmgn and any(number(stats.get(k)) is None for k in ('dev_team_hold_rate', 'top_10_holder_rate')):
             jobs['distribution'] = (lambda: self.gmgn_query('security', mint), {})
         if chain == 'solana' and number(stats.get('top_10_holder_rate')) is None:
@@ -1356,20 +1447,37 @@ class Scanner:
         if chain == 'solana':
             jobs['token_report'] = (lambda: self.solana_report(mint), {})
         if not refreshing:
-            jobs['images'] = (lambda: self.rank_images(self.images(mint, info))[0], [])
-        results = {}
-        with ThreadPoolExecutor(max_workers=7) as pool:
-            pending = {name: pool.submit(fn) for name, (fn, _) in jobs.items()}
-            for name, future in pending.items():
-                try:
-                    results[name] = future.result()
-                except Exception as error:
-                    print('Consulta opcional fallida: ' + name + ' (' + type(error).__name__ + ')', flush=True)
-                    results[name] = jobs[name][1]
+            def images():
+                urls = self.images(mint, info)
+                if not urls:
+                    urls = self.extra_images(mint)
+                return self.rank_images(urls)[0]
+            jobs['images'] = (images, [])
+            if chain == 'solana' and not (pair.get('info') or {}).get('imageUrl') and not info.get('logo'):
+                jobs['backup_images'] = (lambda: self.solana_logos(mint), [])
+        results = self.optional_results(jobs)
         result = dict(results['activity'])
+        pool = results.get('gecko_pool') or {}
+        changes = dict(result.get('priceChange') or {})
+        for period in ('m5','h1','h24'):
+            change_value = number((pool.get('priceChange') or {}).get(period))
+            if number(changes.get(period)) is None and change_value is not None:
+                changes[period] = change_value
+        result['priceChange'] = changes
+        if results.get('pump_meta'):
+            result['project_metadata'] = {**results['pump_meta'], **(result.get('project_metadata') or {})}
+        lookup = results.get('lookup') or {}
+        for field, source in [('priceUsd', 'price'), ('marketCap', 'mcp')]:
+            value = number(lookup.get(source))
+            if (number(result.get(field)) or 0) <= 0 and value and value > 0:
+                result[field] = value
         result.update({key: results[key] for key in ('sniper_text', 'bundler_text', 'dev_sell_text', 'largest_holder')})
         result['dex_paid'] = results['dex_paid']
         logos = results.get('images', [])
+        if not refreshing and not logos:
+            meta = pair.get('info') or {}
+            logos = [url for url in (meta.get('header'), info.get('logo'), meta.get('imageUrl')) if image_url(url)]
+            logos = logos or results.get('backup_images', [])
         report = results.get('token_report') or {}
         if report:
             enriched = dict(info)
@@ -1395,6 +1503,9 @@ class Scanner:
             if (number(enriched.get(key)) or 0) <= 0:
                 enriched[key] = value
         stat = dict(enriched.get('stat') or {})
+        dev_top = number((enriched.get('dev') or {}).get('top_10_holder_rate'))
+        if number(stat.get('top_10_holder_rate')) is None and dev_top is not None and 0 <= dev_top <= 1:
+            stat['top_10_holder_rate'] = dev_top
         security = results.get('distribution') or {}
         if security.get('address') and not same_token(security['address'], mint):
             security = {}
@@ -1413,9 +1524,8 @@ class Scanner:
         result['gmgn_info'] = enriched
         if same_token(info.get('address'), mint):
             result['gmgn_holders'] = holder_total(info.get('holder_count')) or holder_total(stat.get('holder_count'))
-        if (result.get('dev_sell_text') == '⚪ Sin verificar' and self.gmgn
-                and not (info.get('dev') or {}).get('creator_address') and (enriched.get('dev') or {}).get('creator_address')):
-            result['dev_sell_text'] = self.dev_sell(mint, enriched)
+        if not result.get('gmgn_holders'):
+            result['gmgn_holders'] = holder_total(lookup.get('holder_count'))
         return result, logos
 
     def history(self, mint):
@@ -2789,7 +2899,7 @@ class Bot:
     def send_card(self, chat, text, markup, logo, fallback=None, last_resort=None, attempted=None, project=None):
         attempted = set() if attempted is None else attempted
         logos = logo if isinstance(logo, list) else [logo]
-        if self.scanner and hasattr(self.scanner, 'rank_images'):
+        if self.scanner and hasattr(self.scanner, 'rank_images') and not (markup and project and not fallback):
             logos, sharp = self.scanner.rank_images(logos)
             if not sharp and fallback:
                 logos, _ = self.scanner.rank_images(logos + fallback())
@@ -2887,7 +2997,11 @@ class Bot:
                                             args=(callback, 'Procesando…', False))
                     timer.daemon = True
                     timer.start()
-                return self._handle(update)
+                started = time.monotonic()
+                print(f'Entrada Telegram {key}', flush=True)
+                result = self._handle(update)
+                print(f'Fin Telegram {key} en {time.monotonic()-started:.1f}s', flush=True)
+                return result
             except DeliveryRetryError as error:
                 if key and not store.get(key):
                     store.put(key, json.dumps({'steps': error.steps,
@@ -2896,6 +3010,11 @@ class Bot:
                 self.callback_notice(callback, 'Telegram pide esperar; se reintentará automáticamente.')
                 raise
             except Exception as error:
+                trace = error.__traceback__
+                while trace and trace.tb_next:
+                    trace = trace.tb_next
+                if trace:
+                    print(f'Fallo en {trace.tb_frame.f_code.co_name} línea {trace.tb_lineno}', flush=True)
                 # Never log provider bodies, URLs, tokens, or user content.
                 print('Error en update ' + str(update.get('update_id')) + ': ' + type(error).__name__, flush=True)
                 self._report_failure(update)
@@ -2980,6 +3099,7 @@ class Bot:
                 and str(chat)==os.getenv('SCAN_OWNER_ID') and msg.get('from',{}).get('id')==chat):
             return self.activate_icons(chat)
         if self.allowed and chat not in self.allowed:
+            print('Acceso omitido por ALLOWED_CHAT_IDS', flush=True)
             return
         user = ((callback or msg).get('from') or {}).get('id', chat)
         self.housekeeping()
@@ -3053,6 +3173,16 @@ class Bot:
         if action == 'missingpool':
             message = 'Falta la dirección del par para abrir este gráfico.'
             return self.callback_notice(callback, message) if callback else self.send(chat, message)
+        if action == 'estado' and not callback and not group and msg['chat'].get('type') == 'private':
+            if not self.scanner.gmgn:
+                status = 'Desactivado. En Render revisa ENABLE_GMGN=1.'
+            elif not shutil.which('gmgn-cli'):
+                status = 'Falta instalar gmgn-cli en el servidor.'
+            elif time.time() < self.scanner.gmgn_blocked_until:
+                status = 'Límite de consultas. Reintento tras la pausa.'
+            else:
+                status = getattr(self.scanner, 'gmgn_status', 'Activo. Consulta un contrato para comprobar la respuesta.')
+            return self.send(chat, '<b>Miguelote Scan · revisión QGLOW</b>\nGMGN · ' + esc(status, 150))
         if action in ('start', 'help'):
             return self.send(chat, HELP)
         if action in ('chart', 'settings'):
@@ -3135,7 +3265,12 @@ class Bot:
                 if refreshing and pair.get('partial_market'):
                     self.callback_notice(callback, 'Mercado sin cotización. Se conserva la ficha anterior.')
                     return
-                pair, logos = self.scanner.card_inputs(arg, pair, refreshing)
+                try:
+                    pair, logos = self.scanner.card_inputs(arg, pair, refreshing)
+                except (DataError, ValueError, TypeError, KeyError, AttributeError) as error:
+                    print('Ficha básica por fallo de datos opcionales: ' + type(error).__name__, flush=True)
+                    pair = dict(pair, gmgn_info={})
+                    logos = []
                 if claimed:
                     cap = number(pair.get('marketCap'))
                     if cap is not None and cap > 0 and abs(fetched - origin['posted']) <= 60:
@@ -3160,9 +3295,7 @@ class Bot:
                     return result
                 base = pair.get('baseToken') or {}
                 project = (str(base.get('name') or 'Token'), str(base.get('symbol') or '?'), pair.get('chainId') or chain)
-                result=self.send_card(chat,text,markup,logos,project=project,
-                                      fallback=lambda:self.scanner.extra_images(arg),
-                                      last_resort=lambda:self.scanner.solana_logos(arg))
+                result=self.send_card(chat,text,markup,logos,project=project)
                 if isinstance(result,dict) and result.get('message_id'):
                     self.scanner.store.card_snapshot(chat,result['message_id'],current)
                 return result
@@ -3207,7 +3340,14 @@ class Bot:
         except DeliveryRetryError:
             raise
         except DataError as error:
-            if refreshing:return self.callback_notice(callback,'No se pudo actualizar: '+str(error))
+            if isinstance(error, TelegramRequestError):
+                print(f'Telegram rechazó la entrega: HTTP {error.status}', flush=True)
+                if not refreshing and error.status == 400 and action == 'scan' and 'markup' in locals():
+                    return self.send(chat, html.escape(html.unescape(re.sub(r'<[^>]*>', '', text))))
+            if refreshing:
+                if callback.get('_answered'):
+                    return self.send(chat, 'No se pudo actualizar la ficha. Se conserva la consulta anterior.')
+                return self.callback_notice(callback,'No se pudo actualizar: '+str(error))
             return self.send(chat, esc(str(error), 500))
 
     def ensure_polling(self):
