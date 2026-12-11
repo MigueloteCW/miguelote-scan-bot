@@ -32,6 +32,7 @@ USER_AGENT = 'MigueloteScan/1.0'
 SCORE_OK = 70
 SCORE_WARN = 40
 CAPTION_LIMIT = 1024  # pie de foto de Telegram, en unidades UTF-16
+RETAIN_METRIC_SECONDS = 300  # máximo al recuperar una lectura omitida en una actualización
 CHAIN_ALIASES = {'sol': 'solana', 'eth': 'ethereum', 'bnb': 'bsc', 'bnbchain': 'bsc',
                  'arb': 'arbitrum', 'avax': 'avalanche', 'matic': 'polygon',
                  'poly': 'polygon', 'op': 'optimism'}
@@ -133,8 +134,42 @@ def number(value):
     try:
         result = float(value)
         return result if math.isfinite(result) else None
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return None
+
+
+def obj(value):
+    """Un campo JSON opcional inválido no debe invalidar el resto de la ficha."""
+    return value if isinstance(value, dict) else {}
+
+
+def fraction(value):
+    n = number(value)
+    return n if n is not None and 0 <= n <= 1 else None
+
+
+def token_sections(info, mint):
+    info = dict(obj(info))
+    if info.get('address') and not same_token(info['address'], mint):
+        return {}
+    for key in ('stat', 'dev', 'link', 'pool', 'wallet_tags_stat'):
+        if key in info:
+            info[key] = obj(info[key])
+    return info
+
+
+def normalized_market(pair, mint):
+    """Copia superficial. Nunca modifica las respuestas almacenadas en caché."""
+    result = dict(pair)
+    for key in ('baseToken', 'liquidity', 'volume', 'priceChange', 'info',
+                'activity_extra', 'project_metadata'):
+        if key in result:
+            result[key] = obj(result[key])
+    if 'txns' in result:
+        tx = obj(result['txns'])
+        result['txns'] = dict(tx, h24=obj(tx.get('h24')))
+    result['gmgn_info'] = token_sections(result.get('gmgn_info'), mint)
+    return result
 
 
 def fmt(value, money=False, ratio=False):
@@ -270,15 +305,15 @@ class Store:
         value = self.get(key)
         return json.loads(value) if value else None
 
-    def claim_call(self, key, origin):
+    def claim_call(self, key, origin, cap=None):
         with self.lock, self.db:
             cursor = self.db.execute("""
-                INSERT INTO last_calls(chat,chain,mint,posted,message_id,author)
-                VALUES(?,?,?,?,?,?) ON CONFLICT(chat,chain,mint) DO UPDATE SET
+                INSERT INTO last_calls(chat,chain,mint,posted,message_id,author,market_cap)
+                VALUES(?,?,?,?,?,?,?) ON CONFLICT(chat,chain,mint) DO UPDATE SET
                 posted=excluded.posted, message_id=excluded.message_id, author=excluded.author,
-                market_cap=NULL WHERE (excluded.posted,excluded.message_id)
+                market_cap=excluded.market_cap WHERE (excluded.posted,excluded.message_id)
                 > (last_calls.posted,last_calls.message_id)
-            """, (*key, origin['posted'], origin['id'], origin['author']))
+            """, (*key, origin['posted'], origin['id'], origin['author'], cap))
             return cursor.rowcount == 1
 
     def set_call_cap(self, key, message_id, cap):
@@ -322,12 +357,15 @@ class Scanner:
         self.cache = {}
         self.gmgn_blocked_until = 0
         self.gmgn_neg = {}        # consultas auxiliares fallidas: (clave) -> instante
-        self.gmgn_aux_fails = 0   # fallos auxiliares consecutivos
+        self.gmgn_status = ''
+        self.last_distribution = ''
+        self.last_issues = {}
         self._chain = "solana"
         self._task = threading.local()
         self._optional_pool = ThreadPoolExecutor(max_workers=12, thread_name_prefix='scan')
         self.optional_timeout = 14.0 if gmgn else 8.0
         self.dex_lock = threading.RLock()
+        self.report_lock = threading.Lock()
         self.gmgn_lock = threading.RLock()
         self.native_lock = threading.Lock()
         self.native_index = {}
@@ -341,25 +379,34 @@ class Scanner:
     def chain(self, value):
         self._chain = value
 
-    def _run_optional(self, chain, deadline, work):
+    def _run_optional(self, chain, deadline, work, issues):
         # A delayed task must never read the next request's network.
         self._task.chain = chain
         self._task.deadline = deadline
+        self._task.issues = issues
         try:
             if time.monotonic() >= deadline:
                 raise DataError('Consulta opcional caducada.')
             return work()
         finally:
-            del self._task.chain, self._task.deadline
+            del self._task.chain, self._task.deadline, self._task.issues
+
+    def _note(self, key, reason):
+        # Cada tarea solo escribe en el diagnóstico de su propia petición.
+        issues = getattr(self._task, 'issues', None)
+        if issues is not None:
+            issues[key] = reason
 
     def optional_results(self, jobs):
         deadline = time.monotonic() + self.optional_timeout
-        pending = {self._optional_pool.submit(self._run_optional, self.chain, deadline, fn): name
+        issues = {name: {} for name in jobs}
+        pending = {self._optional_pool.submit(self._run_optional, self.chain, deadline, fn, issues[name]): name
                    for name, (fn, _) in jobs.items()}
         results = {name: default for name, (_, default) in jobs.items()}
         done, slow = wait(pending, timeout=max(0, deadline - time.monotonic()))
         for future in slow:
             future.cancel()
+            issues[pending[future]] = {pending[future]: 'tiempo agotado'}
         if slow:
             print('Tiempo agotado en ' + ', '.join(sorted(pending[f] for f in slow)), flush=True)
         for future in done:
@@ -367,7 +414,10 @@ class Scanner:
             try:
                 results[name] = future.result()
             except Exception as error:
+                if not issues[name]:
+                    issues[name][name] = 'sin respuesta válida'
                 print(f'Consulta opcional {name}: {type(error).__name__}', flush=True)
+        self.last_issues = {k: v for notes in issues.values() for k, v in notes.items()}
         return results
 
     def prune(self, max_age=3600, limit=1500):
@@ -520,7 +570,7 @@ class Scanner:
             address=token.get('address')
             if not valid_contract(address) or not isinstance(chain,str) or not re.fullmatch(r'[a-z0-9-]{1,40}',chain):continue
             identity=(chain,normalized(address))
-            liquidity=number((row.get('liquidity') or {}).get('usd')) or 0
+            liquidity=number(obj(row.get('liquidity')).get('usd')) or 0
             if identity not in found or liquidity>found[identity]['liquidity']:
                 found[identity]={'chain':chain,'mint':normalized(address),'name':str(token.get('name') or ticker),'symbol':ticker,'liquidity':liquidity}
         results=sorted(found.values(),key=lambda x:(-x['liquidity'],x['chain'],x['mint']))
@@ -582,8 +632,10 @@ class Scanner:
         for pool in data['data']:
             if not isinstance(pool, dict):
                 continue
-            rel = pool.get('relationships') or {}
-            token_id = ((rel.get('base_token') or {}).get('data') or {}).get('id')
+            rel = obj(pool.get('relationships'))
+            token_id = obj(obj(rel.get('base_token')).get('data')).get('id')
+            if not isinstance(token_id, str):
+                continue
             token = tokens.get(token_id)
             if not token or not valid_contract(token.get('address')):
                 continue
@@ -593,7 +645,7 @@ class Scanner:
             if not str(pool.get('id', '')).startswith(network + '_'):
                 continue
             rows.append({'chainId': chains[network], 'baseToken': token,
-                         'liquidity': {'usd': (pool.get('attributes') or {}).get('reserve_in_usd')}})
+                         'liquidity': {'usd': obj(pool.get('attributes')).get('reserve_in_usd')}})
         return rows
 
     def provider_security(self, source, chain, mint, force=False):
@@ -701,6 +753,7 @@ class Scanner:
                         and isinstance(p.get('chainId'), str)
                         and re.fullmatch(r'[a-z0-9-]{1,40}', p['chainId'])
                         and (url != direct or p['chainId'] == 'solana')]
+                rows = [normalized_market(p, mint) for p in rows]
                 if rows:
                     break
             except RateLimitError as error:
@@ -849,6 +902,11 @@ class Scanner:
         return result
 
     def solana_report(self, mint):
+        # Ventas del DEV, ficha y foto pueden solicitar el mismo informe a la vez.
+        with self.report_lock:
+            return self._solana_report(mint)
+
+    def _solana_report(self, mint):
         key = ('solana_report', mint)
         hit = self.cache.get(key)
         if hit and time.time() - hit[0] < (60 if hit[1] else 30):
@@ -921,25 +979,29 @@ class Scanner:
             self.cache[('gecko_market_pause',)]=time.time()+error.retry_after
             raise
         if not isinstance(data,dict):raise DataError('Respuesta de mercado no válida.')
-        tokens={t.get('id'):t.get('attributes',{}) for t in (data.get('included') or []) if isinstance(t,dict) and t.get('type')=='token'}
+        tokens={t['id']:obj(t.get('attributes')) for t in (data.get('included') or [])
+                if isinstance(t,dict) and t.get('type')=='token' and isinstance(t.get('id'),str)}
         rows=[]
         for pool in data.get('data') or []:
             if not isinstance(pool,dict):continue
-            attr=pool.get('attributes') or {};rel=pool.get('relationships') or {}
-            token_id=((rel.get('base_token') or {}).get('data') or {}).get('id','')
-            token=tokens.get(token_id) or {}
+            attr = obj(pool.get('attributes'))
+            rel = obj(pool.get('relationships'))
+            token_id = obj(obj(rel.get('base_token')).get('data')).get('id')
+            if not isinstance(token_id, str):
+                continue
+            token = obj(tokens.get(token_id))
             # Pool metrics are for the base token. Never relabel quote-token metrics.
             if not token_id.startswith(network+'_') or not same_token(token_id[len(network)+1:],mint) or not same_token(token.get('address'),mint):continue
             if not str(pool.get('id','')).startswith(network+'_'):continue
             price=number(attr.get('base_token_price_usd'))
             if price is None or price<=0:continue
             rows.append({'chainId':self.chain,'pairAddress':attr.get('address'),
-                'dexId':((rel.get('dex') or {}).get('data') or {}).get('id'),
+                'dexId':obj(obj(rel.get('dex')).get('data')).get('id'),
                 'baseToken':{'address':mint,'name':token.get('name'),'symbol':token.get('symbol')},
                 'priceUsd':price,'marketCap':number(attr.get('market_cap_usd')),
                 'fdv':number(attr.get('fdv_usd')),'liquidity':{'usd':number(attr.get('reserve_in_usd'))},
-                'volume':attr.get('volume_usd') or {},'priceChange':attr.get('price_change_percentage') or {},
-                'txns':attr.get('transactions') or {},'gmgn_info':{'logo':token.get('image_url')},
+                'volume':obj(attr.get('volume_usd')),'priceChange':obj(attr.get('price_change_percentage')),
+                'txns':obj(attr.get('transactions')),'gmgn_info':{'logo':token.get('image_url')},
                 'source':'GeckoTerminal'})
         if not rows:raise DataError('Sin mercado verificado para este contrato y red.')
         pair=max(rows,key=lambda p:number(p['liquidity']['usd']) or 0)
@@ -1001,19 +1063,47 @@ class Scanner:
         return pair, [pair], time.time()
 
     def market(self, mint):
+        primary = None
         try:
-            return self.gmgn_market(mint)
+            primary = self.gmgn_market(mint)
+            if (number(primary[0].get('priceUsd')) or 0) > 0 and primary[0].get('pairAddress'):
+                return primary
+            gmgn_error = 'GMGN devolvió una cotización incompleta.'
+            self.gmgn_status = gmgn_error
         except DataError as error:
             gmgn_error = str(error)
             self.gmgn_status = gmgn_error[:140]
             print('Mercado de reserva: ' + self.gmgn_status, flush=True)
         try:
+            fallback, rows, fetched = self._backup_market(mint, gmgn_error)
+        except DataError:
+            if primary:
+                return primary
+            raise
+        if primary:
+            # Solo se trasladan datos del token. Los datos del par se toman
+            # de un único mercado identificado por red y contrato.
+            gmgn_pair = primary[0]
+            if (number(fallback.get('priceUsd')) or 0) <= 0 and (number(gmgn_pair.get('priceUsd')) or 0) > 0:
+                return primary
+            info = dict(obj(fallback.get('gmgn_info')))
+            info.update({k:v for k,v in gmgn_pair['gmgn_info'].items() if v is not None and v != '' and v != {}})
+            fallback = dict(fallback, gmgn_info=info)
+        return fallback, rows, fetched
+
+    def _backup_market(self, mint, gmgn_error):
+        incomplete = None
+        try:
             rows=[p for p in self.dex_pairs(mint) if p['chainId']==self.chain]
             if rows:
-                pair=dict(max(rows,key=lambda p:number((p.get('liquidity') or {}).get('usd')) or 0))
+                priced = [p for p in rows if (number(p.get('priceUsd')) or 0) > 0]
+                pair = dict(max(priced or rows, key=lambda p:number(obj(p.get('liquidity')).get('usd')) or 0))
                 pair.update(gmgn_info={},source='DexScreener',gmgn_error=gmgn_error)
-                return pair,rows,self.cache[('dex',normalized(mint))][0]
-            dex_error = 'Sin pares coincidentes'
+                fetched = self.cache.get(('dex',normalized(mint)), (time.time(),))[0]
+                if priced:
+                    return pair, rows, fetched
+                incomplete = pair, rows, fetched
+            dex_error = 'Sin precio confirmado' if incomplete else 'Sin pares coincidentes'
         except DataError as error:
             dex_error = str(error)
         try:
@@ -1027,21 +1117,37 @@ class Scanner:
             except DataError:
                 pass
             if self.chain == 'solana' and valid_address(mint):
+                if mint.endswith('pump'):
+                    try:
+                        pump = self.pump_market(mint)
+                        if incomplete is None:
+                            incomplete = pump
+                    except DataError:
+                        pass
                 try:
-                    return self.pump_market(mint)
-                except DataError:
-                    pass
-                try:
-                    return self.raydium_market(mint)
+                    ray = self.raydium_market(mint)
+                    if (number(ray[0].get('priceUsd')) or 0) > 0:
+                        return ray
+                    if incomplete is None:
+                        incomplete = ray
                 except DataError as raydium_error:
                     print(f'Raydium {mint}: {raydium_error}', flush=True)
+                if incomplete:
+                    return incomplete
+                if not mint.endswith('pump'):
+                    try:
+                        return self.pump_market(mint)
+                    except DataError:
+                        pass
                 report = self.solana_report(mint)
                 if report:
-                    meta = report.get('tokenMeta') or {}
+                    meta = obj(report.get('tokenMeta'))
                     pair = {'chainId':'solana', 'source':'RugCheck', 'partial_market':True,
                             'baseToken':{'address':mint, 'name':meta.get('name'), 'symbol':meta.get('symbol')},
                             'gmgn_info':{}}
                     return pair, [pair], time.time()
+            if incomplete:
+                return incomplete
             raise DataError('No se pudo obtener el mercado de este contrato en '+self.chain+'. Los proveedores no responden o no tienen cobertura. Reinténtalo más tarde.') from None
 
     def enrich_activity(self,mint,pair):
@@ -1082,13 +1188,15 @@ class Scanner:
         return result
 
     def gmgn_market(self, mint):
-        info = self.gmgn_query('info', mint)
+        info = token_sections(self.gmgn_query('info', mint), mint)
         if not same_token(info.get('address'), mint):
             raise DataError('GMGN no confirmó el contrato solicitado.')
         self.gmgn_status = 'Consulta de token correcta.'
         price = info.get('price') if isinstance(info.get('price'), dict) else {'price': info.get('price')}
         pool = info.get('pool') if isinstance(info.get('pool'), dict) else {}
         current = number(price.get('price'))
+        if current is not None and current <= 0:
+            current = None
         def product(supply):
             value = number(supply)
             return current * value if current is not None and current >= 0 and value is not None and value >= 0 else None
@@ -1096,8 +1204,10 @@ class Scanner:
         for field, window in [('m5', '5m'), ('h1', '1h'), ('h24', '24h')]:
             old = number(price.get('price_' + window))
             changes[field] = (current / old - 1) * 100 if current is not None and old is not None and old > 0 else None
-        address = info.get('biggest_pool_address') or pool.get('pool_address')
-        pair = {'baseToken': {'name': info.get('name') or 'Token', 'symbol': info.get('symbol') or '?'},
+        address = info.get('biggest_pool_address')
+        if not valid_contract(address):
+            address = pool.get('pool_address')
+        pair = {'baseToken': {'address':mint, 'name': info.get('name') or 'Token', 'symbol': info.get('symbol') or '?'},
                 'pairAddress': address if valid_contract(address) else None,
                 'chainId': self.chain, 'source': 'GMGN',
                 'dexId': pool.get('exchange') or 'GMGN', 'priceUsd': current,
@@ -1110,29 +1220,52 @@ class Scanner:
         return pair, [pair], fetched
 
     def gmgn_query(self, command, mint, wallet=None):
-        # CLI processes are CPU-heavy on small instances: keep GMGN serialized.
-        # Independent HTTP providers still run concurrently.
-        deadline = getattr(self._task, 'deadline', time.monotonic() + 8)
-        if not self.gmgn_lock.acquire(timeout=max(0, deadline - time.monotonic())):
-            raise DataError('GMGN ocupado.')
         try:
-            return self._gmgn_query(command, mint, wallet)
-        finally:
-            self.gmgn_lock.release()
+            return self._checked_gmgn(command, mint, wallet)
+        except DataError as error:
+            # Sólo se guardan etiquetas fijas, nunca la salida del proceso ni credenciales.
+            message = str(error).lower()
+            reason = next((short for word, short in (
+                ('autenticación', 'autenticación rechazada'), ('instalar', 'falta gmgn-cli'),
+                ('configurar', 'desactivado'), ('cobertura', 'red sin cobertura'),
+                ('límite', 'cuota agotada'), ('cuota', 'cuota agotada'),
+                ('espera', 'tiempo agotado'), ('ocupado', 'cola ocupada'),
+                ('aplazada', 'tiempo agotado'), ('instantes', 'pausa tras un fallo'),
+                ('formato', 'formato inesperado'), ('versión', 'versión de gmgn-cli incompatible'),
+            ) if word in message), 'sin respuesta válida')
+            self._note(command, reason)
+            raise
 
-    def _gmgn_query(self, command, mint, wallet=None):
+    def _checked_gmgn(self, command, mint, wallet):
         if not valid_contract(mint) or self.chain not in GMGN_CHAINS:
             raise DataError('Sin cobertura de GMGN para esta red.')
         if not self.gmgn:
             raise DataError('GMGN pendiente de configurar: hace falta su clave API de consulta.')
         if command=='dev_sales' and not valid_contract(wallet):raise DataError('Cartera DEV no identificada.')
         key = ('gmgn', self.chain, command, normalized(wallet), normalized(mint)) if command=='dev_sales' else ('gmgn', self.chain, command, normalized(mint))
-        if key in self.cache and time.time() - self.cache[key][0] < 60:
-            return self.cache[key][1]
-        if time.time() - self.gmgn_neg.get(key, 0) < 60:
-            raise DataError('GMGN no devolvió datos para esta consulta hace instantes; reintento en breve.')
+        # Leer la caché nunca debe tener que esperar a otro proceso lento.
+        hit = self.cache.get(key)
+        if hit and time.time() - hit[0] < 60:
+            return hit[1]
+        deadline = getattr(self._task, 'deadline', time.monotonic() + 8)
+        if not self.gmgn_lock.acquire(timeout=max(0, deadline - time.monotonic())):
+            raise DataError('GMGN ocupado.')
+        try:
+            return self._gmgn_query(command, mint, wallet, key)
+        finally:
+            self.gmgn_lock.release()
+
+    def _gmgn_query(self, command, mint, wallet, key):
+        hit = self.cache.get(key)
+        if hit and time.time() - hit[0] < 60:
+            return hit[1]
         if time.time() < self.gmgn_blocked_until:
             raise DataError('GMGN en pausa por límite de consultas; vuelve a intentarlo más tarde.')
+        if time.time() - self.gmgn_neg.get(key, 0) < 60:
+            last_error = self.cache.get(('gmgn_error', key))
+            if last_error:
+                raise DataError(last_error[1])
+            raise DataError('GMGN no devolvió datos para esta consulta hace instantes. Reintento en breve.')
         if not shutil.which('gmgn-cli'):
             raise DataError('Falta instalar gmgn-cli en el equipo del bot.')
         args = ['gmgn-cli', 'token', 'holders' if command in ('sniper_holders','bundler_holders') else command, '--chain', GMGN_CHAINS[self.chain], '--address', mint, '--raw']
@@ -1145,37 +1278,42 @@ class Scanner:
             args += ['--tag', 'sniper' if command=='sniper_holders' else 'bundler', '--limit', '100', '--order-by', 'amount_percentage', '--direction', 'desc']
         if command == 'holders':
             args += ['--limit', '100', '--order-by', 'amount_percentage', '--direction', 'desc']
-        with self.gmgn_lock:
-            delay = 1.1 - (time.monotonic() - self.cache.get(('gmgn_last',), 0))
-            if delay > 0:
-                time.sleep(delay)
-            if time.time() < self.gmgn_blocked_until:
-                raise DataError('GMGN en pausa temporal por cuota.')
-            self.cache[('gmgn_last',)] = time.monotonic()
+        delay = max(0, 1.1 - (time.monotonic() - self.cache.get(('gmgn_last',), -100)))
+        deadline = getattr(self._task, 'deadline', None)
+        if deadline is not None and deadline - time.monotonic() < delay + 0.5:
+            raise DataError('Consulta GMGN aplazada.')
+        if delay:
+            time.sleep(delay)
         def fail(message, limited=False):
             print('GMGN ' + command + ': ' + message, flush=True)
             self.gmgn_neg[key] = time.time()
+            self.cache[('gmgn_error', key)] = (time.time(), message)
             if limited:
                 self.gmgn_blocked_until = time.time() + 300
                 raise DataError(message + ' Pausa de 5 minutos.') from None
             # A token/endpoint failure must not disable unrelated tokens and endpoints.
             raise DataError(message) from None
 
-        remaining = getattr(self._task, 'deadline', time.monotonic() + 7) - time.monotonic()
+        remaining = deadline - time.monotonic() if deadline is not None else 7
         if remaining < 0.5:
             raise DataError('Consulta GMGN aplazada.')
+        self.cache[('gmgn_last',)] = time.monotonic()
         try:
             proc = subprocess.run(args, capture_output=True, text=True, timeout=min(7, remaining), check=False)
         except subprocess.TimeoutExpired:
             fail('GMGN superó el tiempo de espera.')
         except (OSError, ValueError):
             fail('No se pudo ejecutar la consulta de GMGN.')
-        if proc.returncode:
-            report = (proc.stderr or '') + ' ' + (proc.stdout or '')[:500]
-            if re.search(r'401|403|unauthorized|invalid.api.key|missing.api.key', report, re.I):
+        def rejected(report):
+            if re.search(r'\b(?:401|403)\b|unauthorized|invalid.api.key|missing.api.key', report, re.I):
                 fail('GMGN rechazó la autenticación. Comprueba la clave y los permisos.')
-            fail('GMGN no devolvió datos: revisa clave, permisos y cuota gratuita.',
-                 limited=bool(re.search(r'429|rate.?limit|too many|quota', report, re.I)))
+            if re.search(r'\b429\b|rate.?limit|too many requests|quota exceeded|insufficient credits', report, re.I):
+                fail('GMGN alcanzó el límite de consultas.', limited=True)
+            if re.search(r'unknown (?:option|command)|unrecognized argument', report, re.I):
+                fail('La versión instalada de gmgn-cli no reconoce la consulta.')
+            fail('GMGN no devolvió datos para esta consulta.')
+        if proc.returncode:
+            rejected((proc.stderr or '') + ' ' + (proc.stdout or '')[:500])
         try:
             data = json.loads(proc.stdout)
         except ValueError:
@@ -1183,33 +1321,38 @@ class Scanner:
         if not isinstance(data, dict):
             fail('Formato GMGN no reconocido.')
         if data.get('code') not in (None, 0, '0', 200, '200') or data.get('success') is False:
-            fail('GMGN rechazó la consulta.',
-                 limited=bool(re.search(r'429|limit', str(data.get('message') or data.get('msg') or ''), re.I)))
+            rejected(str(data.get('code')) + ' ' + str(data.get('message') or data.get('msg') or ''))
         data = data.get('data', data)
         if not isinstance(data, dict):
             fail('Formato GMGN no reconocido.')
-        self.gmgn_aux_fails = 0
+        self.gmgn_neg.pop(key, None)
+        self.cache.pop(('gmgn_error', key), None)
         self.cache[key] = (time.time(), data)
         return data
 
     def dev_sell(self,mint,info):
         dev=info.get('dev') if isinstance(info.get('dev'),dict) else {}
         creator=dev.get('creator_address')
-        if not valid_contract(creator):return '⚪ Sin verificar'
+        if not valid_wallet(creator, mint):
+            self._note('dev_sales', 'creador sin identificar')
+            return '⚪ Sin verificar'
         # Only the documented token-info "sell" status indicates a sale.
         # "hold", zero balance and "creator_close" do not prove absence/presence of sales.
         if dev.get('creator_token_status')=='sell':return '🔴 Sí'
         try:data=self.gmgn_query('dev_sales',mint,wallet=creator)
         except DataError:return '⚪ Sin verificar'
         rows=data.get('activities')
-        if not isinstance(rows,list):return '⚪ Sin verificar'
+        if not isinstance(rows,list):
+            self._note('dev_sales', 'lista de actividad ausente')
+            return '⚪ Sin verificar'
         for row in rows:
             if not isinstance(row,dict):continue
             token=row.get('token') or {}
             if isinstance(token,dict) and same_token(token.get('address'),mint) and (row.get('event_type') or row.get('type'))=='sell' and row.get('tx_hash'):
                 return '🔴 Sí'
-        if not rows and data.get('next') in (None,''):
+        if not rows and data.get('next') in (None,'') and not data.get('partial'):
             return '🟢 No detectado'
+        self._note('dev_sales', 'actividad sin venta verificable')
         return '⚪ Sin verificar'
 
     def dev_transfers(self, mint, creator):
@@ -1285,7 +1428,7 @@ class Scanner:
         if not valid_address(creator):
             try:
                 token = self.gmgn_query('info', mint)
-                creator = (token.get('dev') or {}).get('creator_address') if token.get('address')==mint else None
+                creator = obj(token.get('dev')).get('creator_address') if token.get('address')==mint else None
             except DataError:
                 creator = None
         lines = ['🕵️ <b>EXPEDIENTE · SOLANA</b>', f'<code>{mint}</code>', '',
@@ -1332,22 +1475,35 @@ class Scanner:
             raise DataError('Etiqueta no válida.')
         data = self.gmgn_query(tag+'_holders', mint)
         rows = data.get('list')
-        if not isinstance(rows, list):
-            raise DataError('GMGN no devolvió la lista de snipers actuales.')
-        seen, total = set(), 0.0
+        if not isinstance(rows, list) or not rows:
+            self._note(tag+'_holders', 'lista vacía' if isinstance(rows, list) else 'lista ausente')
+            raise DataError('GMGN no devolvió carteras para esta etiqueta.')
+        shares = {}
+        repeated = set()
+        partial = bool(len(rows) >= 100 or data.get('next') or data.get('partial'))
         for row in rows:
-            if not isinstance(row, dict) or not valid_contract(row.get('address')):
-                raise DataError('Lista sniper incompleta o no válida.')
-            ratio = number(row.get('amount_percentage'))
-            if ratio is None or not 0 <= ratio <= 1 or row['address'] in seen:
-                raise DataError('Porcentajes sniper no válidos; no se calcula un total.')
-            seen.add(row['address'])
-            total += ratio
-        if total > 1.000001:
-            raise DataError('Porcentajes sniper inconsistentes.')
+            row = obj(row)
+            address = normalized(row.get('address'))
+            share = fraction(row.get('amount_percentage'))
+            if not valid_wallet(address, mint) or share is None:
+                partial = True
+                continue
+            if address in shares:
+                partial = True
+                if shares[address] != share:
+                    repeated.add(address)
+                continue
+            shares[address] = share
+        total = sum((Decimal(str(v)) for k,v in shares.items() if k not in repeated), Decimal(0))
+        if not shares or total > Decimal('1.000001') or (partial and total <= 0):
+            self._note(tag+'_holders', 'lista incompleta o incoherente')
+            raise DataError('Sin un porcentaje verificable para esta etiqueta.')
         label = 'Snipers' if tag=='sniper' else 'Bundled'
-        if len(rows)>=100 or data.get('next'): label += ' (parcial)'
-        return f'🎯 {label}: {fmt(total, ratio=True)}'
+        if partial:
+            return partial_share('🎯 ' + label, total)
+        if 0 < total < Decimal('0.00005'):
+            return f'🎯 {label}: &lt;0.01%'
+        return f'🎯 {label}: {fmt(min(total, Decimal(1)), ratio=True)}'
 
     def dex_paid(self, chain, mint):
         key=('dex_paid',chain,mint)
@@ -1397,7 +1553,7 @@ class Scanner:
 
     def gmgn_lookup(self, mint):
         data = self.gmgn_query('search', mint)
-        for coin in data.get('coins') or []:
+        for coin in data['coins'] if isinstance(data.get('coins'), list) else ():
             if (isinstance(coin, dict) and same_token(coin.get('address'), mint)
                     and coin.get('chain') in (self.chain, GMGN_CHAINS.get(self.chain))):
                 return coin
@@ -1410,10 +1566,11 @@ class Scanner:
                      and same_token((row.get('baseToken') or {}).get('address'), mint)), {})
 
     def card_inputs(self, mint, pair, refreshing=False):
+        pair = normalized_market(pair, mint)
         info = pair.get('gmgn_info') or {}
         chain = self.chain
         def sales():
-            if chain == 'solana' and self.gmgn and not (info.get('dev') or {}).get('creator_address'):
+            if chain == 'solana' and self.gmgn and not valid_address(obj(info.get('dev')).get('creator_address')):
                 creator = self.solana_report(mint).get('creator')
                 if valid_address(creator):
                     return self.dev_sell(mint, {'dev': {'creator_address': creator}})
@@ -1421,7 +1578,7 @@ class Scanner:
 
         jobs = {}
         stats = info.get('stat') or {}
-        if self.gmgn and not (holder_total(info.get('holder_count')) or holder_total(stats.get('holder_count'))):
+        if self.gmgn and (not gmgn_holder_count(info, mint) or (number(pair.get('priceUsd')) or 0) <= 0):
             jobs['lookup'] = (lambda: self.gmgn_lookup(mint), {})
         if (pair.get('pairAddress') and pair.get('source') != 'GeckoTerminal'
                 and any(number((pair.get('priceChange') or {}).get(period)) is None for period in ('m5', 'h1'))):
@@ -1436,11 +1593,16 @@ class Scanner:
             'bundler_text': (lambda: self.current_tag_holdings(mint, 'bundler'), 'Bundled —'),
             'dev_sell_text': (sales, '⚪ Sin verificar'),
         })
-        if not info.get('ath_price') or not info.get('circulating_supply'):
+        if ((number(info.get('ath_price')) or 0) <= 0
+                or (number(info.get('ath_price')) or 0) < (number(pair.get('priceUsd')) or 0)
+                or (number(info.get('circulating_supply')) or 0) <= 0):
             jobs['history'] = (lambda: self.coin_history_by_contract(mint), {})
-        if self.gmgn and any(number(stats.get(k)) is None for k in ('dev_team_hold_rate', 'top_10_holder_rate')):
+        top = fraction(stats.get('top_10_holder_rate'))
+        if top is None:
+            top = fraction(obj(info.get('dev')).get('top_10_holder_rate'))
+        if self.gmgn and (top is None or fraction(stats.get('dev_team_hold_rate')) is None):
             jobs['distribution'] = (lambda: self.gmgn_query('security', mint), {})
-        if chain == 'solana' and number(stats.get('top_10_holder_rate')) is None:
+        if chain == 'solana' and top is None:
             jobs['goplus'] = (lambda: self.provider_security('goplus', chain, mint), {})
         if chain == 'solana':
             jobs['token_report'] = (lambda: self.solana_report(mint), {})
@@ -1454,31 +1616,31 @@ class Scanner:
             if chain == 'solana' and not (pair.get('info') or {}).get('imageUrl') and not info.get('logo'):
                 jobs['backup_images'] = (lambda: self.solana_logos(mint), [])
         results = self.optional_results(jobs)
-        result = dict(results['activity'])
-        pool = results.get('gecko_pool') or {}
+        result = normalized_market(obj(results['activity']) or pair, mint)
+        pool = obj(results.get('gecko_pool'))
         changes = dict(result.get('priceChange') or {})
         for period in ('m5','h1','h24'):
-            change_value = number((pool.get('priceChange') or {}).get(period))
+            change_value = number(obj(pool.get('priceChange')).get(period))
             if number(changes.get(period)) is None and change_value is not None:
                 changes[period] = change_value
         result['priceChange'] = changes
-        if results.get('pump_meta'):
-            result['project_metadata'] = {**results['pump_meta'], **(result.get('project_metadata') or {})}
-        lookup = results.get('lookup') or {}
+        if obj(results.get('pump_meta')):
+            result['project_metadata'] = {**results['pump_meta'], **obj(result.get('project_metadata'))}
+        lookup = obj(results.get('lookup'))
         for field, source in [('priceUsd', 'price'), ('marketCap', 'mcp')]:
             value = number(lookup.get(source))
             if (number(result.get(field)) or 0) <= 0 and value and value > 0:
                 result[field] = value
         result.update({key: results[key] for key in ('sniper_text', 'bundler_text', 'dev_sell_text')})
-        sample = results['holder_sample'] or {}
-        result['largest_holder'] = largest_holder(sample)
+        sample = obj(results['holder_sample'])
+        result['largest_holder'] = largest_holder(sample, mint)
         result['dex_paid'] = results['dex_paid']
         logos = results.get('images', [])
         if not refreshing and not logos:
             meta = pair.get('info') or {}
             logos = [url for url in (meta.get('header'), info.get('logo'), meta.get('imageUrl')) if image_url(url)]
             logos = logos or results.get('backup_images', [])
-        report = results.get('token_report') or {}
+        report = obj(results.get('token_report'))
         if report:
             enriched = dict(info)
             token = report.get('token') or {}
@@ -1488,7 +1650,7 @@ class Scanner:
                 if number(enriched.get('total_supply')) is None:
                     enriched['total_supply'] = supply / 10 ** decimals
             dev = dict(enriched.get('dev') or {})
-            if not dev.get('creator_address') and valid_address(report.get('creator')):
+            if not valid_address(dev.get('creator_address')) and valid_address(report.get('creator')):
                 dev['creator_address'] = report['creator']
                 enriched['dev'] = dev
             result['gmgn_info'] = enriched
@@ -1499,44 +1661,66 @@ class Scanner:
             if url and url not in logos:
                 logos = [*logos, url]
         enriched = dict(result.get('gmgn_info') or info)
-        for key, value in results.get('history', {}).items():
-            if (number(enriched.get(key)) or 0) <= 0:
+        current = number(result.get('priceUsd')) or 0
+        for key, value in obj(results.get('history')).items():
+            if key not in ('ath_price', 'circulating_supply') or (number(value) or 0) <= 0:
+                continue
+            if (number(enriched.get(key)) or 0) <= 0 or (
+                    key == 'ath_price' and number(enriched[key]) < current <= number(value)):
                 enriched[key] = value
+        circulating = number(enriched.get('circulating_supply'))
+        if current > 0 and circulating and circulating > 0 and (number(result.get('marketCap')) or 0) <= 0:
+            result['marketCap'] = current * circulating
+        if current > 0:
+            result.pop('partial_market', None)
         stat = dict(enriched.get('stat') or {})
         dev_top = number((enriched.get('dev') or {}).get('top_10_holder_rate'))
-        if number(stat.get('top_10_holder_rate')) is None and dev_top is not None and 0 <= dev_top <= 1:
+        if fraction(stat.get('top_10_holder_rate')) is None and dev_top is not None and 0 <= dev_top <= 1:
             stat['top_10_holder_rate'] = dev_top
-        security = results.get('distribution') or {}
+        security = obj(results.get('distribution'))
         if security.get('address') and not same_token(security['address'], mint):
             security = {}
         for key in ('top_10_holder_rate', 'dev_team_hold_rate'):
             share = number(security.get(key))
-            if number(stat.get(key)) is None and share is not None and 0 <= share <= 1:
+            if fraction(stat.get(key)) is None and share is not None and 0 <= share <= 1:
                 stat[key] = share
-        gp = results.get('goplus') or {}
+        gp = obj(results.get('goplus'))
         shares = goplus_top_shares(gp)
         if shares:
-            if number(stat.get('top_10_holder_rate')) is None:
+            if fraction(stat.get('top_10_holder_rate')) is None:
                 stat['top_10_holder_rate'] = sum(shares)
             if result.get('largest_holder') is None:
                 result['largest_holder'] = max(shares)
         enriched['stat'] = stat
         result['gmgn_info'] = enriched
-        if same_token(info.get('address'), mint):
-            result['gmgn_holders'] = holder_total(info.get('holder_count')) or holder_total(stat.get('holder_count'))
-        if not result.get('gmgn_holders'):
-            result['gmgn_holders'] = holder_total(lookup.get('holder_count'))
+        result['gmgn_holders'] = gmgn_holder_count(info, mint) or gmgn_holder_count(lookup, mint)
         supplement_wallet_data(result, sample, enriched)
-        def tag_status(value):
-            if '%' not in (value or ''):
-                return 'sin confirmar'
-            return 'parcial' if '(parcial)' in value else 'recibido'
-        self.last_distribution = (
-            f"Snipers · {tag_status(result.get('sniper_text'))}\n"
-            f"Bundled · {tag_status(result.get('bundler_text'))}\n"
-            f"Ventas DEV · {result.get('dev_sell_text') or 'sin confirmar'}"
-        )
+        self.last_distribution = self.distribution_status(result)
         return result, logos
+
+    def distribution_status(self, result):
+        def status(ok, *queries):
+            if ok:
+                return 'recibido'
+            return next((self.last_issues[q] for q in queries if q in self.last_issues), 'sin confirmar')
+        def tag_status(key, command):
+            value = result.get(key) or ''
+            if '(parcial)' in value:
+                return 'parcial' + (' · ' + self.last_issues[command] if command in self.last_issues else '')
+            return status('%' in value, command, key)
+        sale = result.get('dev_sell_text')
+        if sale not in ('🔴 Sí', '🟢 No detectado'):
+            sale = status(False, 'dev_sales', 'dev_sell_text')
+        info = result['gmgn_info']
+        ath = number(info.get('ath_price')) or 0
+        return '\n'.join((
+            'ATH · ' + status(ath > 0 and ath >= (number(result.get('priceUsd')) or 0), 'history'),
+            'Holders · ' + status(result.get('gmgn_holders'), 'search', 'lookup'),
+            'Snipers · ' + tag_status('sniper_text', 'sniper_holders'),
+            'Bundled · ' + tag_status('bundler_text', 'bundler_holders'),
+            'Equipo · ' + status(fraction(info['stat'].get('dev_team_hold_rate')) is not None, 'security', 'distribution'),
+            'Ventas DEV · ' + sale,
+        ))
 
     def history(self, mint):
         pair, _, fetched = self.market(mint)
@@ -1611,6 +1795,8 @@ def solana_purchase_screen(report):
             warnings.append('Un programa externo interviene en las transferencias')
     shares = goplus_top_shares(report)
     concentration = 100 * sum(shares) if shares else None
+    if concentration is None:
+        missing = True
     if concentration is not None and concentration >= 30:
         warnings.append(f'Top 10: {concentration:.2f}% del suministro (umbral del bot: 30%). Puede incluir pools.')
     if critical:
@@ -1775,9 +1961,31 @@ def security_assessment(chain,sources,market=None):
 def holder_total(value):
     if type(value) is int and value > 0:
         return value
-    if isinstance(value, str) and re.fullmatch(r'[0-9]{1,18}', value) and int(value) > 0:
+    if type(value) is float and 0 < value < 2**53 and value.is_integer():
         return int(value)
+    if isinstance(value, str) and re.fullmatch(r'[0-9]{1,18}(?:\.0+)?', value.strip()):
+        return int(value.strip().partition('.')[0]) or None
     return None
+
+
+def gmgn_holder_count(info, mint):
+    if not same_token(info.get('address'), mint):
+        return None
+    return holder_total(info.get('holder_count')) or holder_total(obj(info.get('stat')).get('holder_count'))
+
+
+def valid_wallet(address, mint):
+    if valid_address(mint):
+        return valid_address(address)
+    if isinstance(mint, str) and mint.startswith('0x'):
+        return isinstance(address, str) and bool(re.fullmatch(r'0x[0-9a-fA-F]{40}', address))
+    return valid_contract(address)
+
+
+def partial_share(label, total):
+    """Redondeo hacia abajo para no sobreestimar una muestra incompleta."""
+    pct = int(total * 10000) / 100
+    return f'{label} (parcial): ≥ {pct:.2f}%' if pct else f'{label} (parcial): &gt;0%'
 
 
 def supplement_wallet_data(pair, sample, info):
@@ -1785,11 +1993,12 @@ def supplement_wallet_data(pair, sample, info):
     rows = sample.get('list')
     if not isinstance(rows, list):
         return
-    creator = (info.get('dev') or {}).get('creator_address')
-    totals = {'sniper': 0.0, 'bundler': 0.0}
+    creator = obj(info.get('dev')).get('creator_address')
+    mint = info.get('address') or obj(pair.get('baseToken')).get('address')
+    totals = {'sniper': Decimal(0), 'bundler': Decimal(0)}
     seen = set()
     for row in rows:
-        if not isinstance(row, dict) or not valid_contract(row.get('address')):
+        if not isinstance(row, dict) or not valid_wallet(row.get('address'), mint):
             continue
         address = normalized(row['address'])
         if same_token(address, creator):
@@ -1803,25 +2012,27 @@ def supplement_wallet_data(pair, sample, info):
         seen.add(address)
         for tag in totals:
             if tag in tags:
-                totals[tag] += share
+                totals[tag] += Decimal(str(share))
     for tag, key, label in [('sniper', 'sniper_text', 'Snipers'), ('bundler', 'bundler_text', 'Bundled')]:
         if '%' in (pair.get(key) or '') or not 0 < totals[tag] <= 1:
             continue
-        # Round down so a displayed lower bound never exceeds the observation.
-        pct = math.floor(totals[tag] * 10000) / 100
-        if pct > 0:
-            pair[key] = f'{label} (parcial): ≥ {pct:.2f}%'
+        pair[key] = partial_share(label, totals[tag])
 
 
-def largest_holder(data):
+def largest_holder(data, mint=None):
     rows = data.get('list')
-    if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+    if not isinstance(rows, list):
         return None
-    # The holders query explicitly orders by supply share, descending.
-    top = rows[0]
-    share = number(top.get('amount_percentage'))
-    if valid_contract(top.get('address')) and share is not None and 0 <= share <= 1:
-        return share
+    # La consulta está ordenada de mayor a menor. Una pool no es una cartera individual.
+    for row in rows:
+        if not isinstance(row, dict):
+            return None
+        if row.get('addr_type') in (2, '2'):
+            continue
+        if not valid_wallet(row.get('address'), mint):
+            return None
+        return fraction(row.get('amount_percentage'))
+    return None
 
 
 def lp_burn_share(chain, sources, market):
@@ -2460,6 +2671,8 @@ def visible_rows(text):
     """Index visible data individually so a partial response cannot erase another field."""
     rows = {}
     aliases = {'MC':'Capitalización', 'MC al ATH':'Capitalización al ATH', 'Precio':'Precio actual',
+               'MC en la call':'Capitalización en la call', '🎯 Snipers':'🎯 Snipers actuales',
+               '🎯 Snipers (parcial)':'🎯 Snipers actuales (parcial)',
                'Supply':'Supply total', 'C / V 24 h':'Compras / Ventas 24 h',
                'Vol / Liq 24 h':'Volumen / liquidez 24 h', 'Liq / MC':'Liquidez / MC',
                'Snipers':'Snipers actuales'}
@@ -2515,8 +2728,51 @@ def retain_card_rows(text, current, previous, msg):
     if old is None:
         old_time = (previous or {}).get('time') or msg.get('edit_date') or msg.get('date')
         old = {key:[line,old_time] for key,line in legacy_rows(msg).items()}
+    old = {key: entry for key, entry in obj(old).items()
+           if isinstance(key, str) and isinstance(entry, (list, tuple)) and len(entry) == 2 and isinstance(entry[0], str)}
+    # No conservar una métrica de otro par, ni atribuir ventas al nuevo creador.
+    def changed(key, label):
+        before = (previous or {}).get(key)
+        after = current.get(key)
+        if before and after:
+            return not same_token(before, after)
+        if label in old and label in fresh:
+            return re.sub(r'<[^>]+>', '', old[label][0]) != re.sub(r'<[^>]+>', '', fresh[label])
+        return False
+    if changed('creator', 'DEV'):
+        old.pop('Ventas del DEV', None)
+    if changed('pool', 'Par') or (
+            previous and (previous.get('source') == 'DexPaprika') != (current.get('source') == 'DexPaprika')):
+        for key in ('Par', 'Liquidez', 'Volumen 24 h', '5 min', '1 hora', '24 horas',
+                    'Compras / Ventas 24 h', 'Liquidez / MC', 'Volumen / liquidez 24 h'):
+            old.pop(key, None)
+    # Una variación calculada con el precio anterior deja de ser válida al actualizar.
+    price = number(current.get('price'))
+    old_ath = number((previous or {}).get('ath'))
+    if 'Precio ATH' not in fresh and price and price > 0 and 'Precio ATH' in old:
+        if old_ath and old_ath >= price:
+            current['ath'] = old_ath
+            old['Desde el ATH'] = [metric('Desde el ATH', change((price / old_ath - 1) * 100)), old['Precio ATH'][1]]
+        elif old_ath and old_ath < price:
+            for key in ('Capitalización al ATH', 'Precio ATH', 'Desde el ATH'):
+                old.pop(key, None)
+        else:
+            old.pop('Desde el ATH', None)
+    elif 'Precio ATH' in fresh and current.get('ath') != old_ath:
+        old.pop('Capitalización al ATH', None)
+    for key in ('Liquidez / MC', 'Volumen / liquidez 24 h'):
+        if key not in fresh:
+            old.pop(key, None)
     for key, entry in old.items():
         if key not in records:
+            # La hora original no se renueva en cada intento. Se evita arrastrar
+            # estadísticas de hace días como si fueran una observación reciente.
+            if key not in ('call','Capitalización en la call','Par','DEV') and not key.startswith('red:'):
+                age = current['time'] - (number(entry[1]) or 0)
+                if age < -60 or age > RETAIN_METRIC_SECONDS:
+                    continue
+            if key in ('Capitalización','Valoración diluida (FDV)') and ('Capitalización' in fresh or 'Valoración diluida (FDV)' in fresh):
+                continue
             if key.startswith(('🎯 Snipers', 'Snipers actuales', 'Bundled')):
                 prefix = ('Bundled',) if key.startswith('Bundled') else ('🎯 Snipers', 'Snipers actuales')
                 if any(new.startswith(prefix) for new in fresh):
@@ -2525,6 +2781,9 @@ def retain_card_rows(text, current, previous, msg):
                 continue
             records[key] = entry
     current['shown_rows'] = records
+    current['retained'] = sorted(key for key in records.keys() - fresh.keys()
+                                 if key not in ('call', 'Capitalización en la call', 'DEV', 'Par')
+                                 and not key.startswith('red:'))
     required = ('Capitalización al ATH', 'Precio ATH', 'Desde el ATH', 'Holders',
                 'Top 10', 'Mayor holder', '🎯 Snipers actuales', 'Bundled', 'Equipo', 'Ventas del DEV')
     show_missing = current.get('chain') == 'solana'
@@ -2556,7 +2815,8 @@ def retain_card_rows(text, current, previous, msg):
         row('Top 10'), row('Mayor holder'), row('🎯 Snipers actuales', '🎯 Snipers actuales (parcial)', 'Snipers actuales', '🎯 Snipers'),
         row('Bundled', 'Bundled (parcial)'), row('Equipo'), row('Par'), row('DEV'), row('Ventas del DEV')], branches=True)
     lines.append(row('🦉 DEX pagado'))
-    links = [entry[0] for key, entry in records.items() if key.startswith('red:')]
+    order = ('Web', 'X', 'Telegram', 'TG', *(label for label in SOCIAL_DOMAINS if label not in ('X', 'TG')))
+    links = [records['red:' + label][0] for label in order if 'red:' + label in records]
     if links:
         lines.extend(['🌐 <b>REDES SOCIALES</b>', ' · '.join(links)])
     if row('call'):
@@ -2570,9 +2830,10 @@ def retain_card_rows(text, current, previous, msg):
 def comparison_snapshot(mint,pair,fetched,info):
     return {'mint':mint,'chain':pair.get('chainId'),'source':pair.get('source'),
             'pool':pair.get('pairAddress'),'time':fetched,'price':number(pair.get('priceUsd')),
+            'ath':number(info.get('ath_price')), 'creator':obj(info.get('dev')).get('creator_address'),
             'liquidity':number((pair.get('liquidity') or {}).get('usd')),
             'holders':pair.get('gmgn_holders'),
-            'top10':number((info.get('stat') or {}).get('top_10_holder_rate'))}
+            'top10':number(obj(info.get('stat')).get('top_10_holder_rate'))}
 
 
 def comparison_text(old,new):
@@ -2662,11 +2923,11 @@ def card(mint, pair, fetched, info=None):
     supply=number(info.get('total_supply'))
     supply_text=compact(supply) if supply is not None and supply>=0 else '—'
     age=age_text(info.get('creation_timestamp'),fetched)
-    name=esc(base.get('name') or 'Token',45)
-    symbol=esc(base.get('symbol') or '?',18)
+    name=esc(' '.join(str(base.get('name') or 'Token').split()),45)
+    symbol=esc(' '.join(str(base.get('symbol') or '?').split()),18)
     network = [esc(chain.title())]
     if pair.get('dexId'):
-        network.append(esc(pair['dexId'], 25))
+        network.append(esc(' '.join(str(pair['dexId']).split()), 25))
     if age != '—':
         network.append('🌱 ' + age)
     else:
@@ -3127,6 +3388,13 @@ class Bot:
         if prune:
             prune()
 
+    def remember_check(self, chat, mint, when, details):
+        if len(self.last_checks) >= 1000 and chat not in self.last_checks:
+            self.last_checks.pop(next(iter(self.last_checks)))
+        self.last_checks[chat] = (
+            self.scanner.gmgn_status or 'Sin respuesta comprobada.',
+            '\n' + esc(mint, 70) + '\n' + stamp(when) + '\n' + esc(details, 900))
+
     def own_username(self):
         if self.username is None:
             try:
@@ -3177,10 +3445,10 @@ class Bot:
                     arg='$'+tickers[0].upper()
                 action = 'scan'
         group = msg['chat'].get('type') in ('group', 'supergroup')
-        origin = call_origin(msg) if (group and not callback and action == 'scan'
-                                      and (valid_contract(arg) or network_contract(arg) or arg.startswith('$'))) else None
         if action=='scan' and not callback and text.startswith('/') and re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,19}',arg):
             arg = '$' + arg.upper()
+        origin = call_origin(msg) if (group and not callback and action == 'scan'
+                                      and (valid_contract(arg) or network_contract(arg) or arg.startswith('$'))) else None
         if action=='scan' and re.fullmatch(r'\$[A-Za-z][A-Za-z0-9_]{0,19}',arg):
             if time.monotonic()-max(self.last_request.get(user,-100),self.last_request.get(('ticker',user),-100))<3:
                 return self.send(chat,'Espera unos segundos antes de la siguiente consulta.')
@@ -3222,16 +3490,14 @@ class Bot:
             message = 'Falta la dirección del par para abrir este gráfico.'
             return self.callback_notice(callback, message) if callback else self.send(chat, message)
         if action == 'estado' and not callback and not group and msg['chat'].get('type') == 'private':
+            status, details = self.last_checks.get(chat, ('Activo. Consulta un contrato para comprobar la respuesta.', ''))
             if not self.scanner.gmgn:
                 status = 'Desactivado. En Render revisa ENABLE_GMGN=1.'
             elif not shutil.which('gmgn-cli'):
                 status = 'Falta instalar gmgn-cli en el servidor.'
             elif time.time() < self.scanner.gmgn_blocked_until:
                 status = 'Límite de consultas. Reintento tras la pausa.'
-            else:
-                status = getattr(self.scanner, 'gmgn_status', 'Activo. Consulta un contrato para comprobar la respuesta.')
-            return self.send(chat, '<b>Miguelote Scan · revisión STANK</b>\nGMGN · ' + esc(status, 150)
-                             + self.last_checks.get(chat, ''))
+            return self.send(chat, '<b>Miguelote Scan · revisión 11/12</b>\nGMGN · ' + esc(status, 150) + details)
         if action in ('start', 'help'):
             return self.send(chat, HELP)
         if action in ('chart', 'settings'):
@@ -3255,10 +3521,14 @@ class Bot:
             if not ref and callback:
                 # Old buttons refer to local state, which Render may discard on restart.
                 body=msg.get('text') or msg.get('caption') or ''
-                addresses=[line.strip() for line in body.splitlines() if valid_contract(line.strip())]
+                candidates = [re.sub(r'^(?:📝\s*)?CA:?\s+', '', line.strip()) for line in body.splitlines()]
+                addresses = [value for value in candidates if valid_contract(value)]
                 network=re.search(r'^([A-Za-z0-9-]+) ·',body,re.M) or re.search(r'^Red:\s*([A-Za-z0-9-]+)',body,re.M)
                 if len(addresses)==1 and network:
-                    ref={'chat':chat,'chain':network.group(1).lower(),'mint':addresses[0]}
+                    candidate = {'chat':chat, 'chain':canonical_chain(network.group(1)), 'mint':normalized(addresses[0])}
+                    digest = hashlib.sha256(json.dumps(candidate, sort_keys=True).encode()).hexdigest()[:20]
+                    if digest == arg[4:]:
+                        ref = candidate
             if not ref or ref.get('chat') != chat:
                 message='Esta ficha ha caducado. Envía de nuevo el contrato.'
                 return self.callback_notice(callback,message) if callback else self.send(chat,message)
@@ -3288,7 +3558,7 @@ class Bot:
                         choices=chains or list(GMGN_CHAINS.keys())[1:]
                         buttons=[]
                         for c in choices[:30]:
-                            ref=self.scanner.store.reference({'chat':chat,'chain':c,'mint':arg, 'call_origin':origin})
+                            ref=self.scanner.store.reference({'chat':chat,'chain':c,'mint':arg, 'call_origin':origin,'caller':user})
                             buttons.append({'text':c.title(),'callback_data':action+':ref_'+ref})
                         return self.send(chat,'Elige la red del contrato:',{'inline_keyboard':[buttons[i:i+2] for i in range(0,len(buttons),2)]})
             if not re.fullmatch(r'[a-z0-9-]{1,40}',chain):
@@ -3301,7 +3571,6 @@ class Bot:
             return self.send(chat,esc(str(error),500))
         self.scanner.chain=chain
         call_key = (chat, chain, arg)
-        claimed = origin is not None and self.scanner.store.claim_call(call_key, origin)
         if time.monotonic() - self.last_request.get(user, -100) < 3:
             message = 'Espera unos segundos antes de la siguiente consulta.'
             return self.callback_notice(callback, message) if callback else self.send(chat, message)
@@ -3310,21 +3579,43 @@ class Bot:
             self.callback_notice(callback)  # quita el indicador de carga del botón
         try:
             if action == 'scan':
-                pair, _, fetched = (self.scanner.refresh_market(arg) if refreshing or claimed else self.scanner.market(arg))
-                if refreshing and pair.get('partial_market'):
-                    self.callback_notice(callback, 'Mercado sin cotización. Se conserva la ficha anterior.')
-                    return
+                previous = self.scanner.store.card_snapshot(chat, msg['message_id']) if refreshing else None
+                if previous and (previous.get('chain'),previous.get('mint')) != (chain,arg):
+                    return self.callback_notice(callback, 'El contrato de este botón no coincide con la ficha.')
+                self.scanner.gmgn_status = ''
+                private = msg['chat'].get('type') == 'private'
+                try:
+                    pair, _, fetched = (self.scanner.refresh_market(arg) if refreshing or origin else self.scanner.market(arg))
+                except DataError:
+                    if private:
+                        self.remember_check(chat, arg, time.time(), 'No se encontró mercado disponible para esta consulta.')
+                    raise
+                pair = normalized_market(pair, arg)
                 self.scanner.last_distribution = ''
                 try:
                     pair, logos = self.scanner.card_inputs(arg, pair, refreshing)
-                except (DataError, ValueError, TypeError, KeyError, AttributeError) as error:
+                except (DataError, ValueError, TypeError, KeyError, AttributeError, ArithmeticError) as error:
                     print('Ficha básica por fallo de datos opcionales: ' + type(error).__name__, flush=True)
-                    pair = dict(pair, gmgn_info={})
-                    logos = []
-                if claimed:
-                    cap = number(pair.get('marketCap'))
-                    if cap is not None and cap > 0 and abs(fetched - origin['posted']) <= 60:
-                        self.scanner.store.set_call_cap(call_key, origin['id'], cap)
+                    info = pair['gmgn_info']
+                    pair['gmgn_holders'] = gmgn_holder_count(info, arg)
+                    dev = obj(info.get('dev'))
+                    if valid_wallet(dev.get('creator_address'),arg) and dev.get('creator_token_status') == 'sell':
+                        pair['dev_sell_text'] = '🔴 Sí'
+                    meta = obj(pair.get('info'))
+                    logos = [url for url in (meta.get('header'),info.get('logo'),meta.get('imageUrl')) if image_url(url)]
+                    self.scanner.last_distribution = 'Fallo al completar la ficha. Se conservaron los datos de mercado.'
+                cap = number(pair.get('marketCap'))
+                price = number(pair.get('priceUsd'))
+                if refreshing and (pair.get('partial_market') or not price or price <= 0):
+                    if private:
+                        self.remember_check(chat, arg, fetched, 'Sin precio nuevo. La ficha se mantiene sin cambios.')
+                    self.callback_notice(callback, 'Mercado sin precio actualizado. Se conserva la ficha anterior.')
+                    return
+                # Registrar una call solamente tras una consulta admitida y con mercado.
+                # La actualización nunca cambia el autor, la fecha ni la capitalización de la call.
+                if origin and not refreshing and not pair.get('partial_market') and ((price or 0) > 0 or (cap or 0) > 0):
+                    call_cap = cap if (cap or 0) > 0 and abs(fetched - origin['posted']) <= 60 else None
+                    self.scanner.store.claim_call(call_key, origin, call_cap)
                 info = pair.get('gmgn_info') or {}
                 current=comparison_snapshot(arg,pair,fetched,info)
                 self._delivery_snapshot = {'chat': chat, 'value': current,
@@ -3332,13 +3623,13 @@ class Bot:
                 if group:
                     last_call = self.scanner.store.last_call(call_key)
                     pair = dict(pair, last_call=last_call)
-                if not group and self.scanner.last_distribution:
-                    self.last_checks[chat] = '\n' + esc(arg, 70) + '\n' + self.scanner.last_distribution
                 text=card(arg,pair,fetched,info)
-                previous = self.scanner.store.card_snapshot(chat, msg['message_id']) if refreshing else None
-                if previous and (previous.get('chain'),previous.get('mint')) != (chain,arg):
-                    previous = None
                 text = retain_card_rows(text, current, previous, msg if refreshing else {})
+                if private:
+                    details = self.scanner.last_distribution
+                    if current['retained']:
+                        details += '\nConservados hasta 5 min · ' + ', '.join(current['retained'])
+                    self.remember_check(chat, arg, fetched, details)
                 markup=self.network_keyboard(chat,arg,pair,user)
                 if refreshing:
                     result=self.edit_card(msg,text,markup)
@@ -3397,8 +3688,6 @@ class Bot:
                 if not refreshing and error.status == 400 and action == 'scan' and 'markup' in locals():
                     return self.send(chat, html.escape(html.unescape(re.sub(r'<[^>]*>', '', text))))
             if refreshing:
-                if callback.get('_answered'):
-                    return self.send(chat, 'No se pudo actualizar la ficha. Se conserva la consulta anterior.')
                 return self.callback_notice(callback,'No se pudo actualizar: '+str(error))
             return self.send(chat, esc(str(error), 500))
 
@@ -3462,7 +3751,9 @@ def main():
         mint = normalized(args.scan)
         try:
             pair, _, fetched = scanner.market(mint)
-            print(card(mint, pair, fetched))
+            pair, _ = scanner.card_inputs(mint, pair, refreshing=True)
+            current = comparison_snapshot(mint, pair, fetched, pair['gmgn_info'])
+            print(retain_card_rows(card(mint, pair, fetched), current, None, {}))
             print(json.dumps(keyboard(mint, pair.get('pairAddress'), scanner.chain), ensure_ascii=False, indent=2))
         except DataError as error:
             parser.exit(1, f'{error}\n')
