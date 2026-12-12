@@ -2690,7 +2690,7 @@ def sniper_percentage(text):
 # Únicos valores recuperables. No se guarda HTML ni se vuelven a pegar filas de otra versión.
 CARD_METRICS = {
     'ath': 'Precio ATH', 'holders': 'Holders', 'liquidity': 'Liquidez', 'total': 'Supply total',
-    'circulating': 'Supply circulante', 'volume': 'Volumen 24h', 'buys': 'Compras', 'sells': 'Ventas',
+    'circulating': 'Supply circulante', 'volume': 'Volumen 24h', 'buys': 'Compras 24h', 'sells': 'Ventas',
     'top10': 'Top 10 holder', 'creator_share': 'Billetera DEV', 'snipers': 'Snipers',
     'dev_sell': 'Ventas DEV', 'dex_paid': 'DEX pagado',
 }
@@ -2809,7 +2809,7 @@ def render_card(snapshot):
         row('Supply total', compact(data['total'])),
         row('Supply circulante', compact(circulating)),
         row('Volumen 24h', compact(data['volume'], True)),
-        f"Compras (<b>{quantity(data['buys'])}</b>) - Ventas (<b>{quantity(data['sells'])}</b>)",
+        f"Compras 24h (<b>{quantity(data['buys'])}</b>) - Ventas (<b>{quantity(data['sells'])}</b>)",
     ], branches=True)
     distribution = section('👥 <b>DISTRIBUCIÓN Y DEV</b>', [
         row('Top 10 holder', percent(data['top10'])),
@@ -2821,7 +2821,7 @@ def render_card(snapshot):
     status = '🟢 Sí' if paid is True else '🔴 No' if paid is False else '—'
     dex = section('🦉 <b>DEX Y CONTRATO</b>', [
         f'¿DEX pagado? <b>{status}</b>',
-        row('Contrato', esc(snapshot['mint'])),
+        f"Contrato: <code>{esc(snapshot['mint'])}</code>",
     ], branches=True)
     links = ' · '.join(social_links(snapshot['links'])) or '—'
     socials = ['🌐 <b>REDES SOCIALES</b>', f'<b>{links}</b>']
