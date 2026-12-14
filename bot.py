@@ -34,6 +34,8 @@ SCORE_OK = 70
 SCORE_WARN = 40
 CAPTION_LIMIT = 1024  # pie de foto de Telegram, en unidades UTF-16
 RETAIN_METRIC_SECONDS = 300  # máximo al recuperar una lectura omitida en una actualización
+DEX_APPROVAL_TTL = 24 * 3600  # solo perfiles aprobados, por red y contrato
+DEX_ORDER_BUDGET = 55  # peticiones por minuto, por debajo de las 60 de /orders/v1
 CHAIN_ALIASES = {'sol': 'solana', 'eth': 'ethereum', 'bnb': 'bsc', 'bnbchain': 'bsc',
                  'arb': 'arbitrum', 'avax': 'avalanche', 'matic': 'polygon',
                  'poly': 'polygon', 'op': 'optimism', 'trx': 'tron', 'rhc': 'robinhood',
@@ -338,6 +340,8 @@ class Store:
         with self.lock:
             self.db.execute("DELETE FROM state WHERE (key LIKE 'ref:%' OR key LIKE 'card:%') AND updated < ?",
                             (time.time() - days * 86400,))
+            self.db.execute("DELETE FROM state WHERE key GLOB 'dex-approved:*' AND updated < ?",
+                            (time.time() - DEX_APPROVAL_TTL,))
             self.db.commit()
 
     def reference(self, data=None, key=None):
@@ -429,6 +433,7 @@ class Scanner:
         self._optional_pool = ThreadPoolExecutor(max_workers=12, thread_name_prefix='scan')
         self.optional_timeout = 14.0 if self.gmgn else 8.0
         self.dex_lock = threading.RLock()
+        self._orders_lock = threading.Lock()
         self.report_lock = threading.Lock()
         self.gmgn_lock = threading.RLock()
         self.native_lock = threading.Lock()
@@ -1781,18 +1786,46 @@ class Scanner:
         return f'🎯 {label}: {fmt(min(total, Decimal(1)), ratio=True)}'
 
     def dex_paid(self, chain, mint):
-        key=('dex_paid',chain,mint)
-        cached=self.cache.get(key)
-        # La aprobación del perfil cambia poco. Evita repetir la petición en cada actualización.
-        if cached and time.time()-cached[0] < (300 if cached[1] is True else 60):
+        # Un único pedido en curso. El resto de fuentes siguen trabajando en paralelo.
+        with self._orders_lock:
+            return self._dex_paid(canonical_chain(chain), normalized(mint))
+
+    def _orders_paused(self, until):
+        self.cache[('orders_pause',)] = until
+        retry = datetime.fromtimestamp(math.ceil(until), timezone.utc).strftime('%d/%m %H:%M:%S UTC')
+        self._note('dex_paid', 'Límite de consultas de DexScreener. Pulsa Actualizar a partir del ' + retry)
+        return None
+
+    def _dex_paid(self, chain, mint):
+        now = time.time()
+        key = ('dex_paid', chain, mint)
+        db_key = f'dex-approved:{chain}:{mint}'
+        cached = self.cache.get(key)
+        if not cached:
+            try:
+                checked = number(self.store.get(db_key))
+            except sqlite3.Error:
+                checked = None
+            if checked is not None and 0 <= now - checked < DEX_APPROVAL_TTL:
+                cached = self.cache[key] = (checked, True)
+        if cached and 0 <= now - cached[0] < (DEX_APPROVAL_TTL if cached[1] is True else 60):
+            if cached[1] is True:
+                self._note('dex_approval', 'Sí · perfil aprobado, comprobado el ' + stamp(cached[0]))
             return cached[1]
-        if time.time()<self.cache.get(('orders_pause',),0):
-            self._note('dex_paid', 'DexScreener en pausa por límite')
-            return None
+        pause = self.cache.get(('orders_pause',), 0)
+        if now < pause:
+            return self._orders_paused(pause)
+        # Ventana móvil compartida por todas las redes. No se duerme el hilo de Telegram.
+        window = [t for t in self.cache.get(('orders_window',), []) if 0 <= now - t < 60]
+        if len(window) >= DEX_ORDER_BUDGET:
+            return self._orders_paused(window[0] + 60)
         try:
-            data=self.transport('https://api.dexscreener.com/orders/v1/'+urllib.parse.quote(chain,safe='')+'/'+urllib.parse.quote(mint,safe=''),timeout=self._time_left(5))
-            rows=data.get('orders') if isinstance(data,dict) else data
-            if not isinstance(rows, list) or not matching_order(obj(data), chain, mint):
+            timeout = self._time_left(5)
+            self.cache[('orders_window',)] = window + [now]
+            data = self.transport(dex_orders_url(chain, mint), timeout=timeout)
+            rows = data.get('orders') if isinstance(data, dict) else data
+            if (not isinstance(rows, list) or not matching_order(obj(data), chain, mint)
+                    or obj(data).get('error') or obj(data).get('success') is False):
                 self._note('dex_paid', 'respuesta sin pedidos verificables')
                 return None
             states = set()
@@ -1810,12 +1843,17 @@ class Scanner:
                 return None
             else:
                 result = False
-            self.cache[key]=(time.time(),result)
+            checked = time.time()
+            self.cache[key] = (checked, result)
+            if result is True:
+                self._note('dex_approval', 'Sí · perfil aprobado, comprobado el ' + stamp(checked))
+                try:
+                    self.store.put(db_key, str(checked))
+                except sqlite3.Error:
+                    pass  # la respuesta verificada sigue disponible en memoria
             return result
         except RateLimitError as error:
-            self.cache[('orders_pause',)]=time.time()+max(60,error.retry_after)
-            self._note('dex_paid', 'DexScreener limitó las consultas')
-            return None
+            return self._orders_paused(time.time() + max(60, error.retry_after))
         except DataError:
             self._note('dex_paid', 'DexScreener sin respuesta')
             return None
@@ -2098,7 +2136,8 @@ class Scanner:
             'Billetera DEV · ' + status(fraction(info['stat'].get('creator_hold_rate')) is not None, 'security', 'holder_sample'),
             'Snipers · ' + tag_status('sniper_text', 'sniper_holders'),
             'Ventas DEV · ' + sale,
-            'DEX pagado · ' + status(isinstance(result.get('dex_paid'), bool), 'dex_paid'),
+            'DEX pagado · ' + (self.last_issues.get('dex_approval') or
+                               status(isinstance(result.get('dex_paid'), bool), 'dex_paid')),
         ))
         return '\n'.join(lines)
 
@@ -2139,6 +2178,11 @@ def tracker_snipers(detail):
     if share is None:
         return None
     return '🎯 Snipers: ' + ('&lt;0.01%' if 0 < share < .00005 else fmt(share, ratio=True))
+
+
+def dex_orders_url(chain, mint):
+    return ('https://api.dexscreener.com/orders/v1/' + urllib.parse.quote(chain, safe='')
+            + '/' + urllib.parse.quote(mint, safe=''))
 
 
 def matching_order(row, chain, mint):
@@ -3189,6 +3233,9 @@ def build_card_snapshot(mint, pair, fetched, info=None, previous=None):
                 continue
             if not 0 <= fetched - seen <= RETAIN_METRIC_SECONDS:
                 continue
+            if key == 'dex_paid' and key in pair:
+                # La consulta de pedidos ya aplicó su propio plazo. Un 429 no confirma un «No».
+                continue
             if key in ('liquidity', 'volume', 'buys', 'sells') and not (same_pool and same_scope):
                 continue
             if key in ('creator_share', 'dev_sell') and current['creator'] and old.get('creator'):
@@ -3654,12 +3701,17 @@ class Bot:
         if prune:
             prune()
 
-    def remember_check(self, chat, mint, when, details):
+    def remember_check(self, chat, mint, when, details, orders_chain=None):
         if len(self.last_checks) >= 1000 and chat not in self.last_checks:
             self.last_checks.pop(next(iter(self.last_checks)))
+        extra = ''
+        if orders_chain and valid_contract(mint):
+            url = dex_orders_url(orders_chain, mint)
+            extra = (f'\n<a href="{esc(url, 240)}">Ver pedidos en DexScreener</a>'
+                     '\nEl perfil figura como pagado si tokenProfile aparece con estado approved.')
         self.last_checks[chat] = (
             self.scanner.gmgn_status or 'Sin respuesta comprobada.',
-            '\n' + esc(mint, 70) + '\n' + stamp(when) + '\n' + esc(details, 900))
+            '\n' + esc(mint, 70) + '\n' + stamp(when) + '\n' + esc(details, 900) + extra)
 
     def own_username(self):
         if self.username is None:
@@ -3894,7 +3946,8 @@ class Bot:
                     details = self.scanner.last_distribution
                     if current['retained']:
                         details += '\nConservados hasta 5 min · ' + ', '.join(current['retained'])
-                    self.remember_check(chat, arg, fetched, details)
+                    self.remember_check(chat, arg, fetched, details,
+                                        chain if current['metrics']['dex_paid'] is None else None)
                 markup=self.network_keyboard(chat,arg,pair,user)
                 if refreshing:
                     result=self.edit_card(msg,text,markup)
