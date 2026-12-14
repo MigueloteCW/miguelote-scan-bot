@@ -258,8 +258,10 @@ class Store:
     def __init__(self, path='veraz.sqlite3'):
         # check_same_thread=False: el acceso se serializa con self.lock (webhook con hilos).
         self.lock = threading.RLock()
-        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.db = sqlite3.connect(path, timeout=30.0, check_same_thread=False)
         with self.lock:
+            self.db.execute('PRAGMA journal_mode=WAL')
+            self.db.execute('PRAGMA synchronous=NORMAL')
             self.db.execute("""CREATE TABLE IF NOT EXISTS first_calls (
                 chat INTEGER, chain TEXT, mint TEXT, posted INTEGER, message_id INTEGER,
                 author TEXT NOT NULL, market_cap REAL, PRIMARY KEY(chat, chain, mint))""")
@@ -398,7 +400,9 @@ class Scanner:
                 raise DataError('Consulta opcional caducada.')
             return work()
         finally:
-            del self._task.chain, self._task.deadline, self._task.issues
+            for attr in ('chain', 'deadline', 'issues'):
+                if hasattr(self._task, attr):
+                    delattr(self._task, attr)
 
     def _note(self, key, reason):
         # Cada tarea solo escribe en el diagnóstico de su propia petición.
@@ -1472,7 +1476,7 @@ class Scanner:
         risks = [esc(r['name'],90) for r in report.get('risks') or [] if isinstance(r,dict)
                  and r.get('level') in ('warn','danger') and isinstance(r.get('name'),str)]
         lines += (sales[:1] + ['⚠️ RugCheck · '+risk for risk in risks[:3]]) or ['Sin avisos verificables en las fuentes consultadas.']
-        lines += ['', f'<a href="{rugcheck_url(mint)}">Informe RugCheck</a> · <a href="https://solscan.io/token/{mint}">Contrato en Solscan</a>', stamp(time.time())]
+        lines += ['', f'<a href="https://rugcheck.xyz/tokens/{mint}">Informe RugCheck</a> · <a href="https://solscan.io/token/{mint}">Contrato en Solscan</a>', stamp(time.time())]
         return '\n'.join(lines)
 
     def current_snipers(self, mint):
@@ -2165,12 +2169,7 @@ def aser_report(mint,data):
     return '\n'.join(lines)
 
 
-def rugcheck_url(mint):
-    """El informe se identifica por el contrato del token, incluso si cambia el par."""
-    return 'https://rugcheck.xyz/tokens/' + urllib.parse.quote(mint, safe='')
-
-
-def keyboard(mint, pool, chain='solana', ref=None):
+def keyboard(mint, pool, chain='solana', ref=None, preferred='dexscreener'):
     def action(label, verb):
         data = f'{verb}:{chain}:{mint}'
         if len(data.encode()) > 64 and ref:
@@ -2182,8 +2181,9 @@ def keyboard(mint, pool, chain='solana', ref=None):
     networks = {'solana':'solana', 'ethereum':'ether', 'bsc':'bnb', 'base':'base',
                 'arbitrum':'arbitrum', 'avalanche':'avalanche', 'polygon':'polygon'}
     if chain in networks:
-        charts.append({'text':'DEXTools', 'url':f'https://www.dextools.io/app/en/{networks[chain]}/pair-explorer/{pool}'}
-                      if pool else {'text':'DEXTools', 'callback_data':'missingpool'})
+        dextools = ({'text':'DEXTools', 'url':f'https://www.dextools.io/app/en/{networks[chain]}/pair-explorer/{pool}'}
+                    if pool else {'text':'DEXTools', 'callback_data':'missingpool'})
+        charts = [dextools, dex] if preferred == 'dextools' else [dex, dextools]
     rows = [charts]
     explorers = {'solana':('SolScan','solscan.io'), 'ethereum':('Etherscan','etherscan.io'),
                  'bsc':('BscScan','bscscan.com'), 'base':('BaseScan','basescan.org'),
@@ -2203,7 +2203,6 @@ def keyboard(mint, pool, chain='solana', ref=None):
     if links:
         rows.append(links)
     if chain == 'solana':
-        rows.insert(0, [{'text': 'RugCheck', 'url': rugcheck_url(mint), 'style': 'primary'}])
         rows.append([action('ASER', 'aser'), action('Investigar','investigar')])
     rows.append([action('Actualizar','refresh')])
     return {'inline_keyboard':rows}
@@ -2758,6 +2757,10 @@ def build_card_snapshot(mint, pair, fetched, info=None, previous=None):
             if key in ('creator_share', 'dev_sell') and current['creator'] and old.get('creator'):
                 if not same_token(current['creator'], old['creator']):
                     continue
+            if key == 'dex_paid' and value is True:
+                data[key] = True
+                observed[key] = seen
+                continue
             if key == 'ath' and (not amount(value, positive=True) or (price and price > number(value))):
                 continue
             data[key] = value
@@ -2833,7 +2836,11 @@ def render_card(snapshot):
     socials = ['🌐 <b>REDES SOCIALES</b>', f'<b>{links}</b>']
     stamp_utc = datetime.fromtimestamp(snapshot['time'], timezone.utc).strftime('%d/%m/%Y %H:%M:%S UTC')
     consulted = ['🔄 <b>ÚLTIMA CONSULTA</b>', f'<b>{stamp_utc}</b>']
-    return '\n\n'.join('\n'.join(block) for block in (stats, distribution, dex, socials, consulted))
+    card_text = '\n\n'.join('\n'.join(block) for block in (stats, distribution, dex, socials, consulted))
+    if caption_length(card_text) > CAPTION_LIMIT:
+        socials = ['🌐 <b>REDES SOCIALES</b>', '<b>—</b>']
+        card_text = '\n\n'.join('\n'.join(block) for block in (stats, distribution, dex, socials, consulted))
+    return card_text
 
 
 def card(mint, pair, fetched, info=None):
@@ -3103,7 +3110,8 @@ class Bot:
     def network_keyboard(self, chat, mint, pair, user):
         chain = self.scanner.chain
         ref = self.scanner.store.reference({'chat':chat, 'mint':mint, 'chain':chain})
-        return keyboard(mint, pair.get('pairAddress'), chain, ref)
+        preferred = self.scanner.store.preference(user)
+        return keyboard(mint, pair.get('pairAddress'), chain, ref, preferred=preferred)
 
     def settings(self, chat):
         self.send(chat, 'Elige tu gráfico preferido. Siempre tendrás disponibles los dos botones.',
@@ -3480,7 +3488,7 @@ class Bot:
                                           [{'text':'Quick Intel (web)','url':'https://app.quickintel.io/scanner'}]]}
                 if chain=='solana':
                     markup['inline_keyboard'].append([{'text':'RugCheck (web)',
-                      'url':rugcheck_url(arg)}])
+                      'url':'https://rugcheck.xyz/tokens/'+urllib.parse.quote(arg,safe='')}])
                 if action=='srefresh':
                     return self.edit_card(msg,report,markup)
                 return self.send(chat,report,markup)
@@ -3531,17 +3539,20 @@ class Bot:
         print('Bot iniciado. Pulsa Ctrl+C para detenerlo.', flush=True)
         offset = self.scanner.store.offset()
         next_prune = time.monotonic() + 86400
+        backoff = 2
         while True:
             try:
                 updates = self.api('getUpdates', {'offset': offset, 'timeout': 25,
                                    'allowed_updates': ['message', 'callback_query']})
+                backoff = 2
             except RateLimitError as error:
                 print('Telegram pide esperar ' + str(int(error.retry_after)) + ' s.', flush=True)
                 time.sleep(min(max(error.retry_after, 1), 300))
                 continue
             except DataError as error:
-                print('Servicio temporalmente no disponible: ' + str(error) + ' Reintento en 10 s.', flush=True)
-                time.sleep(10)
+                print(f'Servicio temporalmente no disponible: {error} Reintento en {backoff} s.', flush=True)
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 30)
                 continue
             for update in updates or []:
                 try:
@@ -3593,7 +3604,11 @@ def main():
     try:
         Bot(token, scanner, allowed).run()
     except KeyboardInterrupt:
-        print('Bot detenido.')
+        print('Bot detenido.', flush=True)
+    finally:
+        scanner._optional_pool.shutdown(wait=False, cancel_futures=True)
+        with store.lock:
+            store.db.close()
 
 
 if __name__ == '__main__':
