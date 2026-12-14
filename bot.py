@@ -1063,6 +1063,7 @@ class Scanner:
             price=number(attr.get('base_token_price_usd'))
             if price is None or price<=0:continue
             rows.append({'chainId':self.chain,'pairAddress':attr.get('address'),
+                'pairCreatedAt':attr.get('pool_created_at'),
                 'dexId':obj(obj(rel.get('dex')).get('data')).get('id'),
                 'baseToken':{'address':mint,'name':token.get('name'),'symbol':token.get('symbol')},
                 'priceUsd':price,'marketCap':number(attr.get('market_cap_usd')),
@@ -1121,6 +1122,7 @@ class Scanner:
             raise DataError('Pump.fun no confirmó el contrato.')
         pool = coin.get('pump_swap_pool') or coin.get('raydium_pool')
         pair = {'chainId':'solana', 'source':'Pump.fun', 'dexId':'Pump.fun',
+                'tokenCreatedAt':coin.get('created_timestamp'),
                 'pairAddress':pool if valid_address(pool) else None,
                 'baseToken':{'address':mint, 'name':coin.get('name'), 'symbol':coin.get('symbol')},
                 'marketCap':number(coin.get('usd_market_cap')),
@@ -1227,6 +1229,8 @@ class Scanner:
         token = detail['token']
         pair = {'chainId': 'solana', 'source': 'Solana Tracker',
                 'baseToken': {'address': mint, 'name': token.get('name'), 'symbol': token.get('symbol')},
+                'tokenCreatedAt': obj(token.get('creation')).get('created_time'),
+                'pairCreatedAt': pool.get('createdAt'),
                 'pairAddress': pool['poolId'], 'dexId': pool.get('market'),
                 'priceUsd': amount(obj(pool.get('price')).get('usd'), positive=True),
                 'marketCap': amount(obj(pool.get('marketCap')).get('usd'), positive=True),
@@ -1391,7 +1395,7 @@ class Scanner:
                      and pair.get('pairAddress') and same_token(p.get('pairAddress'),pair['pairAddress'])]
             if matches:
                 row=matches[0]
-                result['activity_extra']={k:row.get(k) for k in ('txns','boosts','pairCreatedAt','info')}
+                result['activity_extra']={k:row.get(k) for k in ('txns','boosts','pairCreatedAt','info','baseToken')}
                 for field, key in [('liquidity','usd'), ('volume','h24')]:
                     value = number((row.get(field) or {}).get(key))
                     if number((result.get(field) or {}).get(key)) is None and value is not None:
@@ -1977,10 +1981,13 @@ class Scanner:
                 jobs['backup_images'] = (lambda: self.solana_logos(mint), [])
         results = self.optional_results(jobs)
         result = normalized_market(obj(results['activity']) or pair, mint)
+        result['chainId'] = chain
         # additional_pool verifica la red, el contrato y el par. Solo cubre huecos.
         pool = obj(results.get('gecko_pool'))
         if pool:
             result['pool_metrics_backup'] = pool_metrics(pool)
+            if not result.get('pairCreatedAt'):
+                result['pairCreatedAt'] = pool.get('pairCreatedAt')
         if obj(results.get('pump_meta')):
             result['project_metadata'] = {**results['pump_meta'], **obj(result.get('project_metadata'))}
         lookup = obj(results.get('lookup'))
@@ -2035,6 +2042,18 @@ class Scanner:
                 logos = [*logos, url]
         enriched = dict(result.get('gmgn_info') or info)
         pool = tracker_pool(detail, mint, result.get('pairAddress'))
+        # La cabecera aprovecha las respuestas ya comprobadas para este contrato.
+        # La fecha del par solo identifica ese mercado, incluso después de una migración.
+        pump = obj(results.get('pump_meta'))
+        extras = (lookup, tracker_token, jupiter, pump, obj(report.get('tokenMeta')),
+                  {'name': gp.get('token_name'), 'symbol': gp.get('token_symbol')})
+        result['header_extra'] = {
+            'name': token_field('name', *extras), 'symbol': token_field('symbol', *extras),
+            'opened': lookup.get('open_timestamp'), 'created': lookup.get('creation_timestamp'),
+            'minted': obj(tracker_token.get('creation')).get('created_time'),
+            'pump_created': pump.get('created_timestamp'),
+            'pool_created': pool.get('createdAt') if result.get('pairAddress') else None,
+        }
         # Solo el mismo par puede aportar cotización o liquidez. tokenSupply es del token.
         if pool and result.get('pairAddress'):
             for key, field in (('priceUsd', 'price'), ('marketCap', 'marketCap')):
@@ -3169,6 +3188,104 @@ def sniper_percentage(text):
     return prefix + match[2] + '%'
 
 
+def token_field(field, *sources):
+    """Un solo renglón de texto sin formato, incluso si el emisor incluye saltos o controles."""
+    limit = 48 if field == 'name' else 20
+    for source in sources:
+        value = obj(source).get(field)
+        if not isinstance(value, str):
+            continue
+        value = re.sub(r'[\x00-\x08\x0e-\x1f\x7f-\x9f\ud800-\udfff\u200b\u202a-\u202e\u2066-\u2069\ufeff]', '', value)
+        value = ' '.join(value.split())
+        if field == 'symbol':
+            value = value.lstrip('$').strip()
+        if value.casefold() in ('', '?', '—', 'n/a', 'unknown', 'null') or (field == 'name' and value == 'Token'):
+            continue
+        return value if len(value) <= limit else value[:limit-1] + '…'
+    return ''
+
+
+def event_time(now, *values):
+    """Acepta segundos, milisegundos o fechas ISO con zona. Descarta fechas imposibles."""
+    for value in values:
+        t = number(value)
+        if t is None and isinstance(value, str):
+            try:
+                date = datetime.fromisoformat(value)
+                if date.tzinfo is not None:
+                    t = date.timestamp()
+            except (ValueError, OverflowError, OSError):
+                continue
+        if t is not None:
+            if t >= 1e12:
+                t /= 1000
+            if 1230768000 <= t <= now:  # 2009-01-01 UTC
+                return t
+    return None
+
+
+def project_identity(mint, pair, info, now, old):
+    """Las fechas de lanzamiento y creación son del token. La del par no se hereda de otro pool."""
+    base = obj(pair.get('baseToken'))
+    activity = obj(pair.get('activity_extra'))
+    extra = obj(pair.get('header_extra'))
+    prev = obj(old.get('header'))
+    dex = obj(activity.get('baseToken'))
+    pool = obj(info.get('pool'))
+    same_pool = bool(pair.get('pairAddress')) and same_token(pair.get('pairAddress'), old.get('pool'))
+    if base.get('address') and not same_token(base['address'], mint):
+        base = {}
+    if not same_token(dex.get('address'), mint):
+        dex = {}
+    sources = (base, info, extra, dex, prev)
+    return {
+        'name': token_field('name', *sources), 'symbol': token_field('symbol', *sources),
+        'opened': event_time(now, info.get('open_timestamp'), extra.get('opened'), prev.get('opened')),
+        'created': event_time(now, info.get('creation_timestamp'), extra.get('created'),
+                              extra.get('minted'), pair.get('tokenCreatedAt'),
+                              extra.get('pump_created'), prev.get('created')),
+        'pool_created': event_time(now, pair.get('pairCreatedAt'), activity.get('pairCreatedAt'),
+                                   extra.get('pool_created'),
+                                   pool.get('creation_timestamp') if same_token(pool.get('pool_address'), pair.get('pairAddress')) else None,
+                                   prev.get('pool_created') if same_pool else None),
+    }
+
+
+def project_caption(snapshot):
+    header = obj(snapshot.get('header'))
+    name = esc(header.get('name') or '')
+    symbol = esc(header.get('symbol') or '')
+    ticker = '$' + symbol if symbol else ''
+    title = f'{name} ({ticker})' if name and ticker else name or ticker
+    if not title:
+        mint = snapshot['mint']
+        title = 'Token ' + esc(mint[:5] + '…' + mint[-4:])
+    chain = canonical_chain(snapshot['chain'])
+    network = {'bsc':'BSC', 'tron':'TRON', 'ton':'TON', 'worldchain':'World Chain',
+               'hyperevm':'HyperEVM', 'opbnb':'opBNB', 'zksync':'zkSync',
+               'xlayer':'X Layer', 'zkevm':'zkEVM'}.get(chain, chain.title())
+    line = f'<b>{esc(network, 40)}</b>'
+    for key, label in (('opened', 'Lanzado'), ('created', 'Creado'), ('pool_created', 'Par creado')):
+        when = header.get(key)
+        if when is None:
+            continue
+        seconds = int(snapshot['time'] - when)
+        if seconds < 60:
+            duration = 'menos de 1 min'
+        elif seconds < 3600:
+            duration = f'{seconds // 60} min'
+        elif seconds < 86400:
+            duration = f'{seconds // 3600} h'
+        else:
+            days = seconds // 86400
+            duration = f'{days} día' if days == 1 else f'{days} días'
+        line += f' · 🌱 {label} hace <b>{duration}</b>'
+        break
+    else:
+        line += ' · Lanzamiento sin confirmar'
+    return f'<b>{title}</b>\n{line}'
+
+
 # Únicos valores recuperables. No se guarda HTML ni se vuelven a pegar filas de otra versión.
 CARD_METRICS = {
     'ath': 'Precio ATH', 'peak_cap': 'Capitalización al ATH',
@@ -3185,7 +3302,7 @@ def build_card_snapshot(mint, pair, fetched, info=None, previous=None):
     info = pair['gmgn_info'] if info is None else token_sections(info, mint, pair.get('chainId'))
     stat, dev = obj(info.get('stat')), obj(info.get('dev'))
     creator = dev.get('creator_address')
-    chain = pair.get('chainId') or 'solana'
+    chain = canonical_chain(pair.get('chainId') or ('solana' if valid_address(mint) else 'Red sin confirmar'))
     current = {'mint': mint, 'chain': chain, 'time': fetched, 'source': pair.get('source'),
                'pool': pair.get('pairAddress'), 'creator': creator if valid_wallet(creator, mint) else None,
                'links': project_urls(info, pair), 'retained': []}
@@ -3217,7 +3334,10 @@ def build_card_snapshot(mint, pair, fetched, info=None, previous=None):
         data['peak_cap'] = None
     observed = {key: fetched for key in CARD_METRICS if data[key] is not None}
     old = obj(previous)
-    if old.get('chain') == chain and same_token(old.get('mint'), mint):
+    if old.get('chain') != chain or not same_token(old.get('mint'), mint):
+        old = {}
+    current['header'] = project_identity(mint, pair, info, fetched, old)
+    if old:
         # Las fichas de la versión anterior guardaban algunos números en el primer nivel.
         cached = obj(old.get('metrics')) if 'metrics' in old else {
             'ath': amount(old.get('ath'), positive=True), 'holders': holder_total(old.get('holders')),
@@ -3320,7 +3440,8 @@ def render_card(snapshot):
     socials = ['🌐 <b>REDES SOCIALES</b>', f'<b>{links}</b>']
     stamp_utc = datetime.fromtimestamp(snapshot['time'], timezone.utc).strftime('%d/%m/%Y %H:%M:%S UTC')
     consulted = ['🔄 <b>ÚLTIMA CONSULTA</b>', f'<b>{stamp_utc}</b>']
-    return '\n\n'.join('\n'.join(block) for block in (stats, distribution, dex, socials, consulted))
+    body = '\n\n'.join('\n'.join(block) for block in (stats, distribution, dex, socials, consulted))
+    return project_caption(snapshot) + '\n' + body
 
 
 def card(mint, pair, fetched, info=None):
