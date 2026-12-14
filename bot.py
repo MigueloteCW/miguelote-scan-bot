@@ -3441,7 +3441,7 @@ def render_card(snapshot):
     stamp_utc = datetime.fromtimestamp(snapshot['time'], timezone.utc).strftime('%d/%m/%Y %H:%M:%S UTC')
     consulted = ['🔄 <b>ÚLTIMA CONSULTA</b>', f'<b>{stamp_utc}</b>']
     body = '\n\n'.join('\n'.join(block) for block in (stats, distribution, dex, socials, consulted))
-    return project_caption(snapshot) + '\n' + body
+    return f'<blockquote>{project_caption(snapshot)}</blockquote>\n\n{body}'
 
 
 def card(mint, pair, fetched, info=None):
