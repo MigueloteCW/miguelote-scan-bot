@@ -19,6 +19,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -35,7 +36,23 @@ CAPTION_LIMIT = 1024  # pie de foto de Telegram, en unidades UTF-16
 RETAIN_METRIC_SECONDS = 300  # máximo al recuperar una lectura omitida en una actualización
 CHAIN_ALIASES = {'sol': 'solana', 'eth': 'ethereum', 'bnb': 'bsc', 'bnbchain': 'bsc',
                  'arb': 'arbitrum', 'avax': 'avalanche', 'matic': 'polygon',
-                 'poly': 'polygon', 'op': 'optimism'}
+                 'poly': 'polygon', 'op': 'optimism', 'trx': 'tron', 'rhc': 'robinhood',
+                 'world-chain': 'worldchain', 'zksync-era': 'zksync'}
+
+# Contratos de redes anunciadas por GoPlus en supported_chains?name=token_security.
+# Nunca se presupone que una dirección 0x pertenezca a Ethereum.
+GOPLUS_CHAINS = {
+    'ethereum': 1, 'bsc': 56, 'arbitrum': 42161, 'polygon': 137, 'opbnb': 204,
+    'zksync': 324, 'linea': 59144, 'base': 8453, 'mantle': 5000, 'unichain': 130,
+    'zircuit': 48900, 'scroll': 534352, 'optimism': 10, 'avalanche': 43114,
+    'cronos': 25, 'gnosis': 100, 'tron': 'tron', 'kcc': 321, 'fon': 201022,
+    'zkfair': 42766, 'story': 1514, 'soneium': 1868, 'jovay': 5734951,
+    'monad': 143, 'plasma': 9745, 'pharos': 1672, 'conflux': 1030,
+    'robinhood': 4663, 'stable': 988, 'arc': 5042, 'sonic': 146, 'abstract': 2741,
+    'hashkey': 177, 'berachain': 80094, 'worldchain': 480, 'morph': 2818,
+    'gravity': 1625, 'xlayer': 196, 'zklink': 810180, 'bitlayer': 200901,
+    'merlin': 4200, 'manta': 169, 'blast': 81457,
+}
 
 # IDs identify native assets independently of symbols shared by unrelated tokens.
 NATIVE_COINS = {
@@ -148,6 +165,28 @@ def fraction(value):
     return n if n is not None and 0 <= n <= 1 else None
 
 
+def percent_to_fraction(value):
+    """Solana Tracker entrega puntos porcentuales, incluso cuando el porcentaje es menor que uno."""
+    n = number(value)
+    return n / 100 if n is not None and 0 <= n <= 100 else None
+
+
+def tracker_creator(detail):
+    address = obj(obj(detail.get('token')).get('creation')).get('creator')
+    return address if valid_address(address) else None
+
+
+def tracker_pool(detail, mint, pool_id=None):
+    pools = detail.get('pools')
+    if obj(detail.get('token')).get('mint') != mint or not isinstance(pools, list):
+        return {}
+    candidates = (pool for pool in pools if isinstance(pool, dict)
+                  and pool.get('tokenAddress') == mint and valid_address(pool.get('poolId'))
+                  and (not pool_id or pool_id == pool['poolId'])
+                  and amount(obj(pool.get('price')).get('usd'), positive=True))
+    return max(candidates, key=lambda p: amount(obj(p.get('liquidity')).get('usd')) or 0, default={})
+
+
 def matches_token_context(data, mint, chain):
     for key in ('address', 'token_address'):
         if data.get(key) and not same_token(data[key], mint):
@@ -202,7 +241,6 @@ def esc(value, limit=100):
 
 def fetch(url, payload=None, timeout=20, extra_headers=None):
     headers = {'User-Agent': USER_AGENT, 'Accept': 'application/json'}
-    headers.update(extra_headers or {})
     data = None
     if payload is not None:
         if isinstance(payload, bytes):
@@ -211,7 +249,11 @@ def fetch(url, payload=None, timeout=20, extra_headers=None):
             headers['Content-Type'] = 'application/json'
             data = json.dumps(payload).encode()
     try:
-        with urllib.request.urlopen(urllib.request.Request(url, data=data, headers=headers), timeout=timeout) as response:
+        request = urllib.request.Request(url, data=data, headers=headers)
+        # Las claves privadas del servicio solo viajan al destino original.
+        for name, value in (extra_headers or {}).items():
+            request.add_unredirected_header(name, value)
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.load(response)
     except urllib.error.HTTPError as error:
         # Only a fixed provider label and numeric status; never expose credential URLs.
@@ -220,7 +262,8 @@ def fetch(url, payload=None, timeout=20, extra_headers=None):
                     'api.dexscreener.com': 'DexScreener (mercado)',
                     'api.telegram.org': 'Telegram',
                     'api.gopluslabs.io': 'GoPlus', 'api.honeypot.is': 'Honeypot.is',
-                    'api.rugcheck.xyz': 'RugCheck'}.get(host, 'Proveedor')
+                    'data.solanatracker.io': 'Solana Tracker', 'api.jup.ag': 'Jupiter',
+                    'openapi.gmgn.ai': 'GMGN', 'api.rugcheck.xyz': 'RugCheck'}.get(host, 'Proveedor')
         if host=='api.telegram.org' and error.code==400 and url.rsplit('/',1)[-1] in ('editMessageText','editMessageCaption'):
             try:
                 detail=json.loads(error.read(16384)).get('description','')
@@ -258,10 +301,8 @@ class Store:
     def __init__(self, path='veraz.sqlite3'):
         # check_same_thread=False: el acceso se serializa con self.lock (webhook con hilos).
         self.lock = threading.RLock()
-        self.db = sqlite3.connect(path, timeout=30.0, check_same_thread=False)
+        self.db = sqlite3.connect(path, check_same_thread=False)
         with self.lock:
-            self.db.execute('PRAGMA journal_mode=WAL')
-            self.db.execute('PRAGMA synchronous=NORMAL')
             self.db.execute("""CREATE TABLE IF NOT EXISTS first_calls (
                 chat INTEGER, chain TEXT, mint TEXT, posted INTEGER, message_id INTEGER,
                 author TEXT NOT NULL, market_cap REAL, PRIMARY KEY(chat, chain, mint))""")
@@ -365,6 +406,18 @@ GECKO_NETWORKS = {'solana':'solana','ethereum':'eth','bsc':'bsc','base':'base',
 class Scanner:
     def __init__(self, store, transport=fetch, gmgn=False):
         self.store, self.transport, self.gmgn = store, transport, gmgn
+        self.tracker_key = (os.getenv('SOLANA_TRACKER_API_KEY', '').strip()
+                            or os.getenv('SOLANATRACKER_API_KEY', '').strip())
+        self.jupiter_key = os.getenv('JUPITER_API_KEY', '').strip()
+        self.gmgn_key = os.getenv('GMGN_API_KEY', '').strip()
+        if self.gmgn_key and os.getenv('ENABLE_GMGN', '1') == '1':
+            self.gmgn = True
+        self._tracker_gate = threading.Lock()
+        self._tracker_info_lock = threading.Lock()
+        self._jupiter_lock = threading.Lock()
+        self._tracker_next = self._jupiter_next = 0.0
+        self._tracker_pause = 0.0
+        self._tracker_error = ''
         self.cache = {}
         self.gmgn_blocked_until = 0
         self.gmgn_neg = {}        # consultas auxiliares fallidas: (clave) -> instante
@@ -374,7 +427,7 @@ class Scanner:
         self._chain = "solana"
         self._task = threading.local()
         self._optional_pool = ThreadPoolExecutor(max_workers=12, thread_name_prefix='scan')
-        self.optional_timeout = 14.0 if gmgn else 8.0
+        self.optional_timeout = 14.0 if self.gmgn else 8.0
         self.dex_lock = threading.RLock()
         self.report_lock = threading.Lock()
         self.gmgn_lock = threading.RLock()
@@ -400,9 +453,7 @@ class Scanner:
                 raise DataError('Consulta opcional caducada.')
             return work()
         finally:
-            for attr in ('chain', 'deadline', 'issues'):
-                if hasattr(self._task, attr):
-                    delattr(self._task, attr)
+            del self._task.chain, self._task.deadline, self._task.issues
 
     def _note(self, key, reason):
         # Cada tarea solo escribe en el diagnóstico de su propia petición.
@@ -680,13 +731,11 @@ class Scanner:
         if not valid_contract(mint):
             raise DataError('Contrato no válido para el escáner.')
         address=urllib.parse.quote(mint, safe='')
-        chain_ids={'ethereum':1,'bsc':56,'base':8453,'arbitrum':42161,
-                   'polygon':137,'avalanche':43114,'optimism':10}
         if source=='goplus':
             if chain=='solana' and valid_address(mint):
                 url='https://api.gopluslabs.io/api/v1/solana/token_security?contract_addresses='+address
-            elif chain in chain_ids and re.fullmatch(r'0x[0-9a-fA-F]{40}',mint):
-                url=f'https://api.gopluslabs.io/api/v1/token_security/{chain_ids[chain]}?contract_addresses={address}'
+            elif goplus_network(chain, mint):
+                url=f'https://api.gopluslabs.io/api/v1/token_security/{GOPLUS_CHAINS[chain]}?contract_addresses={address}'
             else:
                 raise DataError('GoPlus sin cobertura confirmada para esta combinación red/contrato.')
             key_value=os.environ.get('GOPLUS_ACCESS_TOKEN','').strip()
@@ -1075,6 +1124,166 @@ class Scanner:
                 'project_metadata':coin}
         return pair, [pair], time.time()
 
+    def _time_left(self, limit):
+        deadline = getattr(self._task, 'deadline', None)
+        if deadline is not None:
+            limit = min(limit, deadline - time.monotonic() - .05)
+        if limit < .25:
+            raise DataError('Tiempo de consulta agotado.')
+        return limit
+
+    def _tracker_get(self, mint, kind, creator=None):
+        """Solo rutas de lectura. Sin clave la ficha sigue funcionando con las demás fuentes."""
+        if not self.tracker_key or self.chain != 'solana' or not valid_address(mint):
+            return {}
+        path = f'/tokens/{mint}'
+        if kind == 'tracker_ath':
+            path += '/ath'
+        elif kind == 'tracker_sales' and valid_address(creator):
+            path = f'/v2/trades/{mint}/by-wallet/{creator}?fields=basic&limit=100'
+        elif kind != 'tracker':
+            return {}
+        key = (kind, mint, creator)
+        cached = self.cache.get(key)
+        if cached:
+            ttl = 1800 if kind == 'tracker_ath' else 90
+            if time.time() - cached[0] < (ttl if cached[1] else 30):
+                if not cached[1]:
+                    self._note(kind, cached[2])
+                return cached[1]
+        # Separar inicios de petición, sin bloquear otra ruta durante la espera de red.
+        with self._tracker_gate:
+            if time.monotonic() < self._tracker_pause:
+                self._note(kind, self._tracker_error)
+                return {}
+            delay = self._tracker_next - time.monotonic()
+            if delay > 0:
+                if delay + .25 >= self._time_left(4):
+                    self._note(kind, 'tiempo agotado')
+                    return {}
+                time.sleep(delay)
+            self._tracker_next = time.monotonic() + .36
+        reason = 'sin datos del contrato'
+        pause = 0
+        try:
+            data = obj(self.transport('https://data.solanatracker.io' + path,
+                                      timeout=self._time_left(4),
+                                      extra_headers={'x-api-key': self.tracker_key}))
+            # El ATH no siempre devuelve el mint. Se pide por contrato, nunca por símbolo.
+            identity = obj(data.get('token')).get('mint')
+            valid = (not data.get('error') and data.get('success') is not False
+                     and all(data.get(k) in (None, mint) for k in ('mint', 'tokenAddress', 'address'))
+                     and identity in (None, mint))
+            if kind == 'tracker':
+                valid = valid and identity == mint
+            elif kind == 'tracker_ath':
+                valid = valid and amount(data.get('highest_price'), positive=True) is not None
+            else:
+                valid = valid and isinstance(data.get('trades'), list)
+            if valid:
+                self.cache[key] = (time.time(), data)
+                return data
+        except RateLimitError as exc:
+            reason, pause = 'límite de consultas', exc.retry_after
+        except DataError as exc:
+            if 'HTTP 401' in str(exc) or 'HTTP 403' in str(exc):
+                reason, pause = 'clave o permisos rechazados', 120
+            elif 'HTTP 404' not in str(exc):
+                reason = 'sin respuesta'
+        if pause:
+            with self._tracker_gate:
+                self._tracker_error = reason
+                self._tracker_pause = max(self._tracker_pause, time.monotonic() + pause)
+        self._note(kind, reason)
+        self.cache[key] = (time.time(), {}, reason)
+        return {}
+
+    def tracker_info(self, mint):
+        # Datos del token y ventas del creador comparten el mismo informe.
+        with self._tracker_info_lock:
+            return self._tracker_get(mint, 'tracker')
+
+    def tracker_peak(self, mint, current):
+        key = ('tracker_ath', mint, None)
+        hit = self.cache.get(key)
+        if hit and hit[1] and (number(hit[1].get('highest_price')) or 0) < current:
+            self.cache.pop(key, None)
+        peak = self._tracker_get(mint, 'tracker_ath')
+        if peak and (number(peak.get('highest_price')) or 0) < current:
+            self._note('tracker_ath', 'máximo inferior al precio actual')
+            return {}
+        return peak
+
+    def tracker_market(self, mint):
+        detail = self.tracker_info(mint)
+        pool = tracker_pool(detail, mint)
+        if not pool:
+            raise DataError('Solana Tracker sin par confirmado.')
+        token = detail['token']
+        pair = {'chainId': 'solana', 'source': 'Solana Tracker',
+                'baseToken': {'address': mint, 'name': token.get('name'), 'symbol': token.get('symbol')},
+                'pairAddress': pool['poolId'], 'dexId': pool.get('market'),
+                'priceUsd': amount(obj(pool.get('price')).get('usd'), positive=True),
+                'marketCap': amount(obj(pool.get('marketCap')).get('usd'), positive=True),
+                'liquidity': {'usd': amount(obj(pool.get('liquidity')).get('usd'))},
+                'gmgn_info': {}, 'project_metadata': obj(token.get('strictSocials'))}
+        # Los contadores acumulados del pool no son compras/ventas de las últimas 24h.
+        return pair, [pair], self.cache.get(('tracker', mint, None), (time.time(),))[0]
+
+    def tracker_sales(self, mint, creator):
+        """Una venta requiere que el DEV sea el propietario, no solo el pagador de la tasa."""
+        data = self._tracker_get(mint, 'tracker_sales', creator)
+        trades = data.get('trades')
+        if not isinstance(trades, list) or not valid_address(creator):
+            return '⚪ Sin verificar'
+        complete = (data.get('hasNextPage') is False and not data.get('nextCursor')
+                    and not data.get('partial'))
+        observed = False
+        for item in trades:
+            row = obj(item)
+            if (row.get('token') != mint or not valid_signature(row.get('tx'))
+                    or not valid_address(row.get('owner')) or row.get('type') not in ('buy', 'sell')
+                    or not amount(row.get('amount'), positive=True)):
+                complete = False
+                continue
+            if row['owner'] != creator:
+                continue
+            if row['type'] == 'sell':
+                return '🔴 Sí'
+            observed = True
+        if complete and observed:
+            return '🟢 No detectado'
+        if trades:
+            self._note('tracker_sales', 'historial parcial o sin operaciones propias')
+        return '⚪ Sin verificar'
+
+    def jupiter_token(self, mint):
+        """Jupiter publica circSupply y totalSupply por separado. Sin clave admite 0,5 solicitudes/s."""
+        if self.chain != 'solana' or not valid_address(mint):
+            return {}
+        key = ('jupiter', mint)
+        with self._jupiter_lock:
+            hit = self.cache.get(key)
+            if hit and time.time() - hit[0] < (90 if hit[1] else 30):
+                return hit[1]
+            if time.monotonic() < self._jupiter_next:
+                self._note('jupiter', 'límite de consultas')
+                return {}
+            self._jupiter_next = time.monotonic() + (.5 if self.jupiter_key else 2.05)
+        kwargs = {'extra_headers': {'x-api-key': self.jupiter_key}} if self.jupiter_key else {}
+        try:
+            rows = self.transport('https://api.jup.ag/tokens/v2/search?query=' + mint,
+                                  timeout=self._time_left(4), **kwargs)
+            result = next((r for r in rows if obj(r).get('id') == mint), {}) if isinstance(rows, list) else {}
+        except RateLimitError as exc:
+            self._jupiter_next = time.monotonic() + exc.retry_after
+            self._note('jupiter', 'límite de consultas')
+            return {}
+        except DataError:
+            result = {}
+        self.cache[key] = (time.time(), result)
+        return result
+
     def market(self, mint):
         primary = None
         try:
@@ -1119,6 +1328,11 @@ class Scanner:
             dex_error = 'Sin precio confirmado' if incomplete else 'Sin pares coincidentes'
         except DataError as error:
             dex_error = str(error)
+        if self.chain == 'solana' and self.tracker_key:
+            try:
+                return self.tracker_market(mint)
+            except DataError:
+                pass
         try:
             pair, rows, fetched = self.gecko_market(mint)
             pair = dict(pair, gmgn_error=gmgn_error)
@@ -1279,7 +1493,10 @@ class Scanner:
             if last_error:
                 raise DataError(last_error[1])
             raise DataError('GMGN no devolvió datos para esta consulta hace instantes. Reintento en breve.')
-        if not shutil.which('gmgn-cli'):
+        # La consulta de datos públicos no necesita un proceso Node por cada campo.
+        # Se conserva el CLI para instalaciones con credenciales en su propio .env.
+        use_api = bool(self.gmgn_key and (command != 'dev_sales' or not shutil.which('gmgn-cli')))
+        if not use_api and not shutil.which('gmgn-cli'):
             raise DataError('Falta instalar gmgn-cli en el equipo del bot.')
         args = ['gmgn-cli', 'token', 'holders' if command in ('sniper_holders','bundler_holders') else command, '--chain', GMGN_CHAINS[self.chain], '--address', mint, '--raw']
         if command == 'search':
@@ -1311,12 +1528,6 @@ class Scanner:
         if remaining < 0.5:
             raise DataError('Consulta GMGN aplazada.')
         self.cache[('gmgn_last',)] = time.monotonic()
-        try:
-            proc = subprocess.run(args, capture_output=True, text=True, timeout=min(7, remaining), check=False)
-        except subprocess.TimeoutExpired:
-            fail('GMGN superó el tiempo de espera.')
-        except (OSError, ValueError):
-            fail('No se pudo ejecutar la consulta de GMGN.')
         def rejected(report):
             if re.search(r'\b(?:401|403)\b|unauthorized|invalid.api.key|missing.api.key', report, re.I):
                 fail('GMGN rechazó la autenticación. Comprueba la clave y los permisos.')
@@ -1325,12 +1536,30 @@ class Scanner:
             if re.search(r'unknown (?:option|command)|unrecognized argument', report, re.I):
                 fail('La versión instalada de gmgn-cli no reconoce la consulta.')
             fail('GMGN no devolvió datos para esta consulta.')
-        if proc.returncode:
-            rejected((proc.stderr or '') + ' ' + (proc.stdout or '')[:500])
-        try:
-            data = json.loads(proc.stdout)
-        except ValueError:
-            fail('Formato GMGN no reconocido.')
+        if use_api:
+            try:
+                data = self.gmgn_read(command, mint, wallet, min(5, remaining))
+            except RateLimitError as exc:
+                self.gmgn_blocked_until = time.time() + exc.retry_after
+                fail('GMGN alcanzó el límite de consultas.')
+            except DataError as exc:
+                if 'HTTP 401' in str(exc) or 'HTTP 403' in str(exc):
+                    self.gmgn_blocked_until = time.time() + 60
+                    fail('GMGN rechazó la autenticación. Comprueba la clave y los permisos.')
+                fail('GMGN no respondió a la consulta.')
+        else:
+            try:
+                proc = subprocess.run(args, capture_output=True, text=True, timeout=min(7, remaining), check=False)
+            except subprocess.TimeoutExpired:
+                fail('GMGN superó el tiempo de espera.')
+            except (OSError, ValueError):
+                fail('No se pudo ejecutar la consulta de GMGN.')
+            if proc.returncode:
+                rejected((proc.stderr or '') + ' ' + (proc.stdout or '')[:500])
+            try:
+                data = json.loads(proc.stdout)
+            except ValueError:
+                fail('Formato GMGN no reconocido.')
         if not isinstance(data, dict):
             fail('Formato GMGN no reconocido.')
         if data.get('code') not in (None, 0, '0', 200, '200') or data.get('success') is False:
@@ -1342,6 +1571,31 @@ class Scanner:
         self.cache.pop(('gmgn_error', key), None)
         self.cache[key] = (time.time(), data)
         return data
+
+    def gmgn_read(self, command, mint, wallet, timeout):
+        chain = GMGN_CHAINS[self.chain]
+        params = {'chain': chain, 'address': mint}
+        if command in ('info', 'security'):
+            path = 'token/' + command
+        elif command == 'search':
+            path, params = 'market/search', {'chain': chain, 'q': mint}
+        elif command in ('holders', 'sniper_holders', 'bundler_holders'):
+            path = 'market/token_top_holders'
+            params.update(limit=100, order_by='amount_percentage', direction='desc')
+            if command != 'holders':
+                params['tag'] = command.split('_')[0]
+        elif command == 'dev_sales' and valid_wallet(wallet, mint):
+            # Sin CLI se verifican ventas positivas en la actividad de la propia cartera.
+            path = 'user/wallet_activity'
+            params = {'chain': chain, 'wallet_address': wallet, 'limit': 50}
+        else:
+            raise DataError('Consulta de lectura no disponible.')
+        params.update(timestamp=int(time.time()), client_id=str(uuid.uuid4()))
+        url = 'https://openapi.gmgn.ai/v1/' + path + '?' + urllib.parse.urlencode(params)
+        body = self.transport(url, timeout=timeout, extra_headers={'X-APIKEY': self.gmgn_key})
+        if command == 'dev_sales' and isinstance(obj(body).get('data'), dict):
+            body = {**body, 'data': {**body['data'], 'partial': True}}
+        return body
 
     def dev_sell(self,mint,info):
         dev=info.get('dev') if isinstance(info.get('dev'),dict) else {}
@@ -1361,7 +1615,9 @@ class Scanner:
         for row in rows:
             if not isinstance(row,dict):continue
             token=row.get('token') or {}
-            if isinstance(token,dict) and same_token(token.get('address'),mint) and (row.get('event_type') or row.get('type'))=='sell' and row.get('tx_hash'):
+            if row.get('wallet_address') and not same_token(row['wallet_address'], creator):
+                continue
+            if isinstance(token,dict) and same_token(token.get('address') or token.get('token_address'),mint) and (row.get('event_type') or row.get('type'))=='sell' and row.get('tx_hash'):
                 return '🔴 Sí'
         if not rows and data.get('next') in (None,'') and not data.get('partial'):
             return '🟢 No detectado'
@@ -1476,12 +1732,18 @@ class Scanner:
         risks = [esc(r['name'],90) for r in report.get('risks') or [] if isinstance(r,dict)
                  and r.get('level') in ('warn','danger') and isinstance(r.get('name'),str)]
         lines += (sales[:1] + ['⚠️ RugCheck · '+risk for risk in risks[:3]]) or ['Sin avisos verificables en las fuentes consultadas.']
-        lines += ['', f'<a href="https://rugcheck.xyz/tokens/{mint}">Informe RugCheck</a> · <a href="https://solscan.io/token/{mint}">Contrato en Solscan</a>', stamp(time.time())]
+        lines += ['', f'<a href="{rugcheck_url(mint)}">Informe RugCheck</a> · <a href="https://solscan.io/token/{mint}">Contrato en Solscan</a>', stamp(time.time())]
         return '\n'.join(lines)
 
     def current_snipers(self, mint):
-        try:return self.current_tag_holdings(mint,'sniper')
-        except DataError:return self.aser_snipers(mint)
+        try:
+            return self.current_tag_holdings(mint, 'sniper')
+        except DataError:
+            if self.chain == 'solana' and self.tracker_key:
+                reading = tracker_snipers(self.tracker_info(mint))
+                if reading:
+                    return reading
+            return self.aser_snipers(mint)
 
     def current_tag_holdings(self, mint, tag):
         if tag not in ('sniper','bundler'):
@@ -1521,21 +1783,41 @@ class Scanner:
     def dex_paid(self, chain, mint):
         key=('dex_paid',chain,mint)
         cached=self.cache.get(key)
-        if cached and time.time()-cached[0]<60:
+        # La aprobación del perfil cambia poco. Evita repetir la petición en cada actualización.
+        if cached and time.time()-cached[0] < (300 if cached[1] is True else 60):
             return cached[1]
         if time.time()<self.cache.get(('orders_pause',),0):
+            self._note('dex_paid', 'DexScreener en pausa por límite')
             return None
         try:
-            data=self.transport('https://api.dexscreener.com/orders/v1/'+urllib.parse.quote(chain,safe='')+'/'+urllib.parse.quote(mint,safe=''),timeout=4)
+            data=self.transport('https://api.dexscreener.com/orders/v1/'+urllib.parse.quote(chain,safe='')+'/'+urllib.parse.quote(mint,safe=''),timeout=self._time_left(5))
             rows=data.get('orders') if isinstance(data,dict) else data
-            if not isinstance(rows,list) or not all(isinstance(r,dict) and r.get('type') and r.get('status') for r in rows):
+            if not isinstance(rows, list) or not matching_order(obj(data), chain, mint):
+                self._note('dex_paid', 'respuesta sin pedidos verificables')
                 return None
-            states={r['status'] for r in rows if r['type']=='tokenProfile'}
-            result=True if 'approved' in states else (None if states-{'rejected','cancelled'} else False)
+            states = set()
+            uncertain = False
+            for entry in rows:
+                row = obj(entry)
+                if not matching_order(row, chain, mint) or not row.get('type'):
+                    uncertain = True
+                elif row['type'] == 'tokenProfile':
+                    states.add(str(row.get('status', '')).lower())
+            if 'approved' in states:
+                result = True
+            elif uncertain or states - {'rejected', 'cancelled'}:
+                self._note('dex_paid', 'perfil pendiente o sin confirmar')
+                return None
+            else:
+                result = False
             self.cache[key]=(time.time(),result)
             return result
         except RateLimitError as error:
             self.cache[('orders_pause',)]=time.time()+max(60,error.retry_after)
+            self._note('dex_paid', 'DexScreener limitó las consultas')
+            return None
+        except DataError:
+            self._note('dex_paid', 'DexScreener sin respuesta')
             return None
 
     def coin_history_by_contract(self, mint):
@@ -1583,17 +1865,47 @@ class Scanner:
         pair = normalized_market(pair, mint)
         info = pair.get('gmgn_info') or {}
         chain = self.chain
+        if (pair.get('chainId') and pair['chainId'] != chain) or (
+                obj(pair.get('baseToken')).get('address') and not same_token(pair['baseToken']['address'], mint)):
+            raise DataError('El mercado no coincide con la red y el contrato.')
+        stats = obj(info.get('stat'))
+        dev_info = obj(info.get('dev'))
+        top = fraction(stats.get('top_10_holder_rate'))
+        if top is None:
+            top = fraction(dev_info.get('top_10_holder_rate'))
+        need_dev = fraction(stats.get('creator_hold_rate')) is None
+        need_supply = not (amount(info.get('total_supply'), positive=True)
+                           and amount(info.get('circulating_supply'), positive=True))
+        need_ath = not amount(info.get('ath_price'), positive=True) or (
+            number(info['ath_price']) < (number(pair.get('priceUsd')) or 0))
+        tracker = chain == 'solana' and bool(self.tracker_key)
+
         def sales():
-            if chain == 'solana' and self.gmgn and not valid_address(obj(info.get('dev')).get('creator_address')):
-                creator = self.solana_report(mint).get('creator')
-                if valid_address(creator):
-                    return self.dev_sell(mint, {'dev': {'creator_address': creator}})
-            return self.dev_sell(mint, info)
+            creator = dev_info.get('creator_address')
+            origin = info
+            if chain == 'solana' and not valid_address(creator):
+                if tracker:
+                    creator = tracker_creator(self.tracker_info(mint))
+                if not valid_address(creator):
+                    creator = self.solana_report(mint).get('creator')
+                origin = {'dev': {'creator_address': creator}}
+            if not valid_wallet(creator, mint):
+                self._note('dev_sales', 'creador sin identificar')
+                return '⚪ Sin verificar'
+            result = self.dev_sell(mint, origin) if self.gmgn or dev_info.get('creator_token_status') == 'sell' else '⚪ Sin verificar'
+            if tracker and result not in ('🔴 Sí', '🟢 No detectado'):
+                result = self.tracker_sales(mint, creator)
+            return result
 
         jobs = {}
-        stats = info.get('stat') or {}
         if self.gmgn and (not gmgn_holder_count(info, mint) or (number(pair.get('priceUsd')) or 0) <= 0):
             jobs['lookup'] = (lambda: self.gmgn_lookup(mint), {})
+        if tracker:
+            jobs['tracker'] = (lambda: self.tracker_info(mint), {})
+            if need_ath or not amount(info.get('circulating_supply'), positive=True):
+                jobs['tracker_ath'] = (lambda: self.tracker_peak(mint, number(pair.get('priceUsd')) or 0), {})
+        if chain == 'solana' and need_supply:
+            jobs['jupiter'] = (lambda: self.jupiter_token(mint), {})
         if (pair.get('pairAddress') and pair.get('source') != 'GeckoTerminal'
                 and any(value is None for value in pool_metrics(pair).values())):
             jobs['gecko_pool'] = (lambda: self.additional_pool(mint, pair), {})
@@ -1602,21 +1914,17 @@ class Scanner:
         jobs.update({
             'activity': (lambda: self.enrich_activity(mint, pair), dict(pair)),
             'dex_paid': (lambda: self.dex_paid(chain,mint), None),
-            'holder_sample': (lambda: self.gmgn_query('holders', mint), {}),
             'sniper_text': (lambda: self.current_snipers(mint), '🎯 Snipers —'),
             'dev_sell_text': (sales, '⚪ Sin verificar'),
         })
-        if ((number(info.get('ath_price')) or 0) <= 0
-                or (number(info.get('ath_price')) or 0) < (number(pair.get('priceUsd')) or 0)
-                or (number(info.get('total_supply')) or 0) <= 0
-                or (number(info.get('circulating_supply')) or 0) <= 0):
+        if need_ath or need_supply:
             jobs['history'] = (lambda: self.coin_history_by_contract(mint), {})
-        top = fraction(stats.get('top_10_holder_rate'))
-        if top is None:
-            top = fraction(obj(info.get('dev')).get('top_10_holder_rate'))
-        if self.gmgn and (top is None or fraction(stats.get('creator_hold_rate')) is None):
+        if self.gmgn and (top is None or need_dev):
             jobs['distribution'] = (lambda: self.gmgn_query('security', mint), {})
-        if chain == 'solana' and top is None:
+        if self.gmgn and (need_dev or dev_info.get('creator_token_status') != 'sell'):
+            jobs['holder_sample'] = (lambda: self.gmgn_query('holders', mint), {})
+        if ((chain == 'solana' and top is None)
+                or (goplus_network(chain, mint) and (top is None or need_dev or need_supply))):
             jobs['goplus'] = (lambda: self.provider_security('goplus', chain, mint), {})
         if chain == 'solana':
             jobs['token_report'] = (lambda: self.solana_report(mint), {})
@@ -1643,13 +1951,30 @@ class Scanner:
             if (number(result.get(field)) or 0) <= 0 and value and value > 0:
                 result[field] = value
         result.update({key: results[key] for key in ('sniper_text', 'dev_sell_text')})
-        sample = obj(results['holder_sample'])
+        sample = obj(results.get('holder_sample'))
         result['dex_paid'] = results['dex_paid']
         logos = results.get('images', [])
         if not refreshing and not logos:
             meta = pair.get('info') or {}
             logos = [url for url in (meta.get('header'), info.get('logo'), meta.get('imageUrl')) if image_url(url)]
             logos = logos or results.get('backup_images', [])
+        detail = obj(results.get('tracker'))
+        tracker_token = obj(detail.get('token'))
+        jupiter = obj(results.get('jupiter'))
+        gp = obj(results.get('goplus'))
+        creator = tracker_creator(detail) if chain == 'solana' else gp.get('creator_address')
+        if valid_wallet(creator, mint) and not valid_wallet(dev_info.get('creator_address'), mint):
+            info = dict(info, dev={**dev_info, 'creator_address': creator})
+            result['gmgn_info'] = info
+        if detail or jupiter:
+            result['project_metadata'] = {
+                **{k: jupiter.get(k) for k in ('website', 'twitter', 'telegram') if jupiter.get(k)},
+                **obj(tracker_token.get('strictSocials')), **obj(result.get('project_metadata'))}
+            if not refreshing:
+                for image in (tracker_token.get('image'), jupiter.get('icon')):
+                    url = token_image_url(image)
+                    if url and url not in logos:
+                        logos = [*logos, url]
         report = obj(results.get('token_report'))
         if report:
             enriched = dict(info)
@@ -1671,7 +1996,30 @@ class Scanner:
             if url and url not in logos:
                 logos = [*logos, url]
         enriched = dict(result.get('gmgn_info') or info)
+        pool = tracker_pool(detail, mint, result.get('pairAddress'))
+        # Solo el mismo par puede aportar cotización o liquidez. tokenSupply es del token.
+        if pool and result.get('pairAddress'):
+            for key, field in (('priceUsd', 'price'), ('marketCap', 'marketCap')):
+                value = amount(obj(pool.get(field)).get('usd'), positive=True)
+                if not amount(result.get(key), positive=True) and value:
+                    result[key] = value
+            if amount(obj(result.get('liquidity')).get('usd')) is None:
+                result['liquidity'] = {'usd': amount(obj(pool.get('liquidity')).get('usd'))}
+        if not amount(enriched.get('total_supply'), positive=True):
+            enriched['total_supply'] = (amount(jupiter.get('totalSupply'), positive=True)
+                                        or amount(gp.get('total_supply'), positive=True)
+                                        or amount(tracker_pool(detail, mint).get('tokenSupply'), positive=True))
+        if not amount(enriched.get('circulating_supply'), positive=True):
+            circ = amount(jupiter.get('circSupply'), positive=True)
+            total = amount(enriched.get('total_supply'), positive=True)
+            if circ and (not total or circ <= total * 1.000001):
+                enriched['circulating_supply'] = circ
         current = number(result.get('priceUsd')) or 0
+        peak = obj(results.get('tracker_ath'))
+        ath = amount(peak.get('highest_price'), positive=True)
+        if ath and ath >= current and (need_ath or ath == number(enriched.get('ath_price'))):
+            enriched['ath_price'] = ath
+            result['ath_market_cap'] = amount(peak.get('highest_market_cap'), positive=True)
         for key, value in obj(results.get('history')).items():
             if key not in ('ath_price', 'circulating_supply', 'total_supply') or (number(value) or 0) <= 0:
                 continue
@@ -1697,14 +2045,27 @@ class Scanner:
             share = fraction(security.get(source))
             if fraction(stat.get(key)) is None and share is not None:
                 stat[key] = share
-        gp = obj(results.get('goplus'))
-        shares = goplus_top_shares(gp)
+        risk = obj(detail.get('risk'))
+        if fraction(stat.get('top_10_holder_rate')) is None:
+            stat['top_10_holder_rate'] = percent_to_fraction(risk.get('top10'))
+        if fraction(stat.get('creator_hold_rate')) is None:
+            if chain == 'solana' and (not creator or not tracker_creator(detail)
+                                      or same_token(creator, tracker_creator(detail))):
+                stat['creator_hold_rate'] = percent_to_fraction(obj(risk.get('dev')).get('percentage'))
+            elif chain != 'solana' and valid_wallet(creator, mint) and same_token(creator, gp.get('creator_address')):
+                stat['creator_hold_rate'] = fraction(gp.get('creator_percent'))
+        snipers = tracker_snipers(detail)
+        if snipers and (not sniper_percentage(result['sniper_text']) or '(parcial)' in result['sniper_text']):
+            result['sniper_text'] = snipers
+        shares = goplus_top_shares(gp) if chain == 'solana' else goplus_evm_shares(gp, mint)
         if shares and fraction(stat.get('top_10_holder_rate')) is None:
             stat['top_10_holder_rate'] = sum(shares)
         enriched['stat'] = stat
         result['gmgn_info'] = enriched
         result['gmgn_holders'] = gmgn_holder_count(info, mint) or gmgn_holder_count(lookup, mint)
         supplement_wallet_data(result, sample, enriched)
+        if tracker:
+            result['tracker_status'] = ('recibido' if detail else self.last_issues.get('tracker', 'sin respuesta'))
         self.last_distribution = self.distribution_status(result)
         return result, logos
 
@@ -1722,38 +2083,69 @@ class Scanner:
             return 'recibido'
         sale = result.get('dev_sell_text')
         if sale not in ('🔴 Sí', '🟢 No detectado'):
-            sale = status(False, 'dev_sales', 'dev_sell_text')
+            sale = status(False, 'tracker_sales', 'dev_sales', 'dev_sell_text')
         info = result['gmgn_info']
         ath = number(info.get('ath_price')) or 0
-        return '\n'.join((
-            'ATH · ' + status(ath > 0 and ath >= (number(result.get('priceUsd')) or 0), 'history'),
-            'Holders · ' + status(result.get('gmgn_holders'), 'search', 'lookup'),
-            'Supply circulante · ' + status((number(info.get('circulating_supply')) or 0) > 0, 'history'),
+        lines = ['Mercado · ' + str(result.get('source') or 'sin confirmar')]
+        if self.chain == 'solana':
+            lines.append('Solana Tracker · ' + (result.get('tracker_status', 'sin respuesta') if self.tracker_key
+                                               else 'falta SOLANA_TRACKER_API_KEY en Render'))
+        lines.extend((
+            'ATH · ' + status(ath > 0 and ath >= (number(result.get('priceUsd')) or 0), 'tracker_ath', 'history'),
+            'Holders · ' + (status(result.get('gmgn_holders'), 'search', 'lookup') if self.gmgn else 'GMGN desactivado'),
+            'Supply circulante · ' + status((number(info.get('circulating_supply')) or 0) > 0, 'jupiter', 'history'),
             'Top 10 holder · ' + status(fraction(info['stat'].get('top_10_holder_rate')) is not None, 'security', 'goplus'),
             'Billetera DEV · ' + status(fraction(info['stat'].get('creator_hold_rate')) is not None, 'security', 'holder_sample'),
             'Snipers · ' + tag_status('sniper_text', 'sniper_holders'),
             'Ventas DEV · ' + sale,
+            'DEX pagado · ' + status(isinstance(result.get('dex_paid'), bool), 'dex_paid'),
         ))
+        return '\n'.join(lines)
 
     def history(self, mint):
         pair, _, fetched = self.market(mint)
-        info = pair['gmgn_info']
-        ath = number(info.get('ath_price'))
-        current = number(pair.get('priceUsd'))
-        if ath is None or ath <= 0:
-            return ('<b>ATH de precio · GMGN</b>\nNo disponible en la respuesta de GMGN.\n'
-                    'ATH histórico sin verificar. No se calcula con el suministro actual.')
-        if current is not None and ath < current:
-            return '<b>ATH de precio · GMGN</b>\nDato inconsistente: inferior al precio actual. ATH sin verificar.'
-        return (f'<b>ATH de precio reportado por GMGN</b>\n{fmt(ath, money=True)}\n\n'
-                'Fecha del ATH: no disponible en este campo.\n'
-                f'{ath_mc(info)}\n'
-                '*Si aparece ≈: estimación con suministro actual; MC histórico sin verificar.\n'
-                'Dato del proveedor, sin contraste independiente de todo el historial.\n'
-                f'Consulta: {stamp(fetched)}')
+        info = token_sections(pair.get('gmgn_info'), mint, self.chain)
+        ath = amount(info.get('ath_price'), positive=True)
+        current = amount(pair.get('priceUsd')) or 0
+        source, peak = 'GMGN', {}
+        if self.chain == 'solana' and self.tracker_key and (
+                not ath or ath < current or not amount(info.get('circulating_supply'), positive=True)):
+            peak = self.tracker_peak(mint, current)
+            if peak and (not ath or ath < current or ath == number(peak['highest_price'])):
+                ath, source = number(peak['highest_price']), 'Solana Tracker'
+            else:
+                peak = {}
+        if not ath or ath < current:
+            backup = self.coin_history_by_contract(mint)
+            ath, source = amount(backup.get('ath_price'), positive=True), 'CoinGecko'
+            if not ath or ath < current:
+                return '<b>Precio ATH</b>\nSin un máximo verificable para este contrato.'
+            info.update(backup)
+        cap = amount(peak.get('highest_market_cap'), positive=True)
+        info['ath_price'] = ath
+        when = number(peak.get('timestamp'))
+        lines = [f'<b>Precio ATH · {source}</b>', fmt(ath, money=True)]
+        if when and 10**12 <= when <= 1000 * time.time():
+            lines.append('Fecha del máximo · ' + stamp(when / 1000))
+        lines.append('Capitalización al ATH · <b>' + compact(cap, True) + '</b>' if cap else ath_mc(info))
+        lines.append('Según el historial disponible del proveedor. ≈ indica una estimación con el suministro circulante actual.')
+        lines.append('Consulta · ' + stamp(fetched))
+        return '\n'.join(lines)
 
 
 # Verified tax data is deliberately distinct from DEX pool fees and slippage.
+def tracker_snipers(detail):
+    share = percent_to_fraction(obj(obj(detail.get('risk')).get('snipers')).get('totalPercentage'))
+    if share is None:
+        return None
+    return '🎯 Snipers: ' + ('&lt;0.01%' if 0 < share < .00005 else fmt(share, ratio=True))
+
+
+def matching_order(row, chain, mint):
+    return ((not row.get('chainId') or row['chainId'] == chain)
+            and (not row.get('tokenAddress') or same_token(row['tokenAddress'], mint)))
+
+
 def known_flag(value):
     if isinstance(value,dict):value=value.get('status')
     if value in (True,1,'1'):return True
@@ -1778,6 +2170,20 @@ def goplus_top_shares(report):
         addresses.add(address)
         balances.append(balance)
     return [balance / supply for balance in balances] if sum(balances) <= supply else []
+
+
+def goplus_evm_shares(report, mint):
+    rows = report.get('holders')
+    if not isinstance(rows, list) or len(rows) != 10:
+        return []
+    shares = {}
+    for row in rows:
+        address = obj(row).get('address')
+        share = fraction(obj(row).get('percent'))
+        if not valid_wallet(address, mint) or share is None or normalized(address) in shares:
+            return []
+        shares[normalized(address)] = share
+    return list(shares.values()) if sum(shares.values()) <= 1 else []
 
 
 def solana_purchase_screen(report):
@@ -2169,7 +2575,32 @@ def aser_report(mint,data):
     return '\n'.join(lines)
 
 
-def keyboard(mint, pool, chain='solana', ref=None, preferred='dexscreener'):
+def rugcheck_url(mint):
+    """El informe se identifica por el contrato del token, incluso si cambia el par."""
+    return 'https://rugcheck.xyz/tokens/' + urllib.parse.quote(mint, safe='')
+
+
+def goplus_network(chain, mint):
+    if chain not in GOPLUS_CHAINS or not isinstance(mint, str):
+        return False
+    pattern = r'T[1-9A-HJ-NP-Za-km-z]{33}' if chain == 'tron' else r'0x[0-9a-fA-F]{40}'
+    return bool(re.fullmatch(pattern, mint))
+
+
+def audit_button(chain, mint):
+    """Un único informe por red. El enlace es público y nunca contiene la clave de la API."""
+    chain = canonical_chain(chain)
+    if chain == 'solana' and valid_address(mint):
+        return {'text': 'Solana Tracker', 'style': 'success',
+                'url': 'https://www.solanatracker.io/rugcheck/' + mint}
+    if goplus_network(chain, mint):
+        return {'text': 'GoPlus', 'style': 'primary',
+                'url': f'https://console.gopluslabs.io/token-security/{GOPLUS_CHAINS[chain]}/{mint}'}
+    return None
+
+
+def keyboard(mint, pool, chain='solana', ref=None):
+    chain = canonical_chain(chain)
     def action(label, verb):
         data = f'{verb}:{chain}:{mint}'
         if len(data.encode()) > 64 and ref:
@@ -2181,9 +2612,8 @@ def keyboard(mint, pool, chain='solana', ref=None, preferred='dexscreener'):
     networks = {'solana':'solana', 'ethereum':'ether', 'bsc':'bnb', 'base':'base',
                 'arbitrum':'arbitrum', 'avalanche':'avalanche', 'polygon':'polygon'}
     if chain in networks:
-        dextools = ({'text':'DEXTools', 'url':f'https://www.dextools.io/app/en/{networks[chain]}/pair-explorer/{pool}'}
-                    if pool else {'text':'DEXTools', 'callback_data':'missingpool'})
-        charts = [dextools, dex] if preferred == 'dextools' else [dex, dextools]
+        charts.append({'text':'DEXTools', 'url':f'https://www.dextools.io/app/en/{networks[chain]}/pair-explorer/{pool}'}
+                      if pool else {'text':'DEXTools', 'callback_data':'missingpool'})
     rows = [charts]
     explorers = {'solana':('SolScan','solscan.io'), 'ethereum':('Etherscan','etherscan.io'),
                  'bsc':('BscScan','bscscan.com'), 'base':('BaseScan','basescan.org'),
@@ -2202,6 +2632,9 @@ def keyboard(mint, pool, chain='solana', ref=None, preferred='dexscreener'):
         links.append({'text':'Mapa 🫧', 'url':url})
     if links:
         rows.append(links)
+    audit = audit_button(chain, mint)
+    if audit:
+        rows.insert(0, [audit])
     if chain == 'solana':
         rows.append([action('ASER', 'aser'), action('Investigar','investigar')])
     rows.append([action('Actualizar','refresh')])
@@ -2694,7 +3127,8 @@ def sniper_percentage(text):
 
 # Únicos valores recuperables. No se guarda HTML ni se vuelven a pegar filas de otra versión.
 CARD_METRICS = {
-    'ath': 'Precio ATH', 'holders': 'Holders', 'liquidity': 'Liquidez', 'total': 'Supply total',
+    'ath': 'Precio ATH', 'peak_cap': 'Capitalización al ATH',
+    'holders': 'Holders', 'liquidity': 'Liquidez', 'total': 'Supply total',
     'circulating': 'Supply circulante', 'volume': 'Volumen 24h', 'buys': 'Compras 24h', 'sells': 'Ventas',
     'top10': 'Top 10 holder', 'creator_share': 'Billetera DEV', 'snipers': 'Snipers',
     'dev_sell': 'Ventas DEV', 'dex_paid': 'DEX pagado',
@@ -2719,6 +3153,7 @@ def build_card_snapshot(mint, pair, fetched, info=None, previous=None):
         'cap': amount(pair.get('marketCap'), positive=True),
         'price': amount(pair.get('priceUsd'), positive=True),
         'ath': amount(info.get('ath_price'), positive=True),
+        'peak_cap': amount(pair.get('ath_market_cap'), positive=True),
         'holders': holder_total(pair.get('gmgn_holders')) or gmgn_holder_count(info, mint),
         'total': amount(info.get('total_supply'), positive=True),
         'circulating': amount(info.get('circulating_supply'), positive=True),
@@ -2734,6 +3169,8 @@ def build_card_snapshot(mint, pair, fetched, info=None, previous=None):
     price = data['price']
     if data['ath'] is not None and price and data['ath'] < price:
         data['ath'] = None
+    if data['ath'] is None:
+        data['peak_cap'] = None
     observed = {key: fetched for key in CARD_METRICS if data[key] is not None}
     old = obj(previous)
     if old.get('chain') == chain and same_token(old.get('mint'), mint):
@@ -2757,11 +3194,9 @@ def build_card_snapshot(mint, pair, fetched, info=None, previous=None):
             if key in ('creator_share', 'dev_sell') and current['creator'] and old.get('creator'):
                 if not same_token(current['creator'], old['creator']):
                     continue
-            if key == 'dex_paid' and value is True:
-                data[key] = True
-                observed[key] = seen
-                continue
             if key == 'ath' and (not amount(value, positive=True) or (price and price > number(value))):
+                continue
+            if key == 'peak_cap' and (not data['ath'] or data['ath'] != cached.get('ath')):
                 continue
             data[key] = value
             observed[key] = seen
@@ -2805,12 +3240,14 @@ def render_card(snapshot):
         return '&lt;0.01%' if 0 < value < .00005 else fmt(value, ratio=True)
 
     ath, current, circulating = data['ath'], data['price'], data['circulating']
-    peak_cap = number(ath * circulating) if ath and circulating else None
+    recorded = amount(data.get('peak_cap'), positive=True)
+    peak_cap = compact(recorded, True) if recorded else (
+        '≈ ' + compact(ath * circulating, True) if ath and circulating else None)
     distance = change((current / ath - 1) * 100) if ath and current else '—'
     stats = section('📊 <b>TOKEN STATS</b>', [
         row('Capitalización', compact(data['cap'], True)),
         row('Precio actual', price(current)),
-        row('Capitalización al ATH', '≈ ' + compact(peak_cap, True) if peak_cap is not None else None),
+        row('Capitalización al ATH', peak_cap),
         row('Precio ATH', price(ath)),
         row('Desde el ATH', distance),
         row('Holders', quantity(data['holders'])),
@@ -2836,11 +3273,7 @@ def render_card(snapshot):
     socials = ['🌐 <b>REDES SOCIALES</b>', f'<b>{links}</b>']
     stamp_utc = datetime.fromtimestamp(snapshot['time'], timezone.utc).strftime('%d/%m/%Y %H:%M:%S UTC')
     consulted = ['🔄 <b>ÚLTIMA CONSULTA</b>', f'<b>{stamp_utc}</b>']
-    card_text = '\n\n'.join('\n'.join(block) for block in (stats, distribution, dex, socials, consulted))
-    if caption_length(card_text) > CAPTION_LIMIT:
-        socials = ['🌐 <b>REDES SOCIALES</b>', '<b>—</b>']
-        card_text = '\n\n'.join('\n'.join(block) for block in (stats, distribution, dex, socials, consulted))
-    return card_text
+    return '\n\n'.join('\n'.join(block) for block in (stats, distribution, dex, socials, consulted))
 
 
 def card(mint, pair, fetched, info=None):
@@ -2851,11 +3284,12 @@ def sources_text(pair, fetched, gmgn_note=''):
     lines = [
         '<b>Fuentes y alcance</b>',
         f'Mercado de la ficha · {esc(pair.get("source","GMGN"))} · {esc(pair.get("chainId","solana"))}',
-        'El precio ATH procede de GMGN o CoinGecko para el mismo contrato. El signo ≈ indica una estimación con el precio ATH y el suministro circulante actual.',
+        'ATH de GMGN, Solana Tracker o CoinGecko para el mismo contrato, según su cobertura histórica. La capitalización del ATH puede proceder de Solana Tracker. ≈ indica una estimación con el precio ATH y el suministro circulante actual.',
+        'El suministro circulante se lee de GMGN, Jupiter o CoinGecko. El total no se usa como sustituto.',
         'Compras y ventas cuentan operaciones en las últimas 24 horas.',
-        'El número de holders procede exclusivamente de GMGN. El porcentaje del Top 10 puede completarse con GoPlus.',
-        'Billetera DEV indica el porcentaje del suministro en la cartera creadora identificada. Las ventas se comprueban con GMGN. «No detectado» se limita al historial consultado.',
-        'Snipers indica la participación de las carteras etiquetadas por GMGN o la lectura disponible de ASER. ≥ indica un mínimo en una muestra parcial.',
+        'El número de holders procede exclusivamente de GMGN. El Top 10 y el porcentaje del creador se pueden completar con Solana Tracker o GoPlus.',
+        'Ventas DEV se comprueba con GMGN o las operaciones del creador en Solana Tracker. «No detectado» se limita al historial consultado.',
+        'Snipers indica la participación actual según GMGN, ASER o Solana Tracker. ≥ indica un mínimo en una muestra parcial.',
         'DEX pagado indica si DexScreener confirma la aprobación del perfil del token.',
         'Si una consulta devuelve información incompleta, se pueden conservar valores de los últimos cinco minutos para ese mismo contrato.',
     ]
@@ -2892,11 +3326,11 @@ HELP = ('<b>Miguelote Scan · Multired</b>\n'
         'Pega un contrato, escribe $CHOP o utiliza /scan RED:CONTRATO. Ejemplo: base:0x…\n'
         '/chart — elegir DexScreener o DEXTools\n'
         '/holders CONTRATO — top holders GMGN\n'
-        '/snipers CONTRATO — detección GMGN\n'
+        '/snipers CONTRATO — participación actual\n'
         '/security CONTRATO — escáner de riesgos\n'
-        '/ath CONTRATO — máximo del historial disponible\n\n'
-        'Los charts se abren en el navegador. Bubble Maps depende de cobertura externa. '
-        'Datos: GMGN. ATH de precio reportado por el proveedor; no certificado independientemente.')
+        '/ath CONTRATO — máximo del historial disponible\n'
+        '/estado — comprobar las fuentes en privado\n\n'
+        'Abre el informe del contrato en Solana Tracker para Solana o en GoPlus para las redes compatibles.')
 
 
 
@@ -3110,8 +3544,7 @@ class Bot:
     def network_keyboard(self, chat, mint, pair, user):
         chain = self.scanner.chain
         ref = self.scanner.store.reference({'chat':chat, 'mint':mint, 'chain':chain})
-        preferred = self.scanner.store.preference(user)
-        return keyboard(mint, pair.get('pairAddress'), chain, ref, preferred=preferred)
+        return keyboard(mint, pair.get('pairAddress'), chain, ref)
 
     def settings(self, chat):
         self.send(chat, 'Elige tu gráfico preferido. Siempre tendrás disponibles los dos botones.',
@@ -3323,12 +3756,17 @@ class Bot:
         if action == 'estado' and not callback and not group and msg['chat'].get('type') == 'private':
             status, details = self.last_checks.get(chat, ('Activo. Consulta un contrato para comprobar la respuesta.', ''))
             if not self.scanner.gmgn:
-                status = 'Desactivado. En Render revisa ENABLE_GMGN=1.'
-            elif not shutil.which('gmgn-cli'):
-                status = 'Falta instalar gmgn-cli en el servidor.'
+                status = 'Desactivado. En Render revisa GMGN_API_KEY y ENABLE_GMGN=1.'
+            elif not self.scanner.gmgn_key and not shutil.which('gmgn-cli'):
+                status = 'Falta GMGN_API_KEY en Render.'
+            elif 'autenticación' in status.lower():
+                status = 'Autenticación rechazada. Revisa GMGN_API_KEY y los permisos.'
             elif time.time() < self.scanner.gmgn_blocked_until:
                 status = 'Límite de consultas. Reintento tras la pausa.'
-            return self.send(chat, '<b>Miguelote Scan · ficha ordenada</b>\nGMGN · ' + esc(status, 150) + details)
+            tracker_status = 'clave configurada' if self.scanner.tracker_key else 'falta SOLANA_TRACKER_API_KEY en Render'
+            if 'Solana Tracker · ' not in details:
+                details = '\nSolana Tracker · ' + tracker_status + details
+            return self.send(chat, '<b>Miguelote Scan · estado</b>\nGMGN · ' + esc(status, 150) + details)
         if action in ('start', 'help'):
             return self.send(chat, HELP)
         if action in ('chart', 'settings'):
@@ -3486,9 +3924,9 @@ class Bot:
                 ref=self.scanner.store.reference({'chat':chat,'mint':arg,'chain':chain})
                 markup={'inline_keyboard':[[{'text':'🔄 Reescanear','callback_data':'srefresh:ref_'+ref}],
                                           [{'text':'Quick Intel (web)','url':'https://app.quickintel.io/scanner'}]]}
-                if chain=='solana':
-                    markup['inline_keyboard'].append([{'text':'RugCheck (web)',
-                      'url':'https://rugcheck.xyz/tokens/'+urllib.parse.quote(arg,safe='')}])
+                audit = audit_button(chain, arg)
+                if audit:
+                    markup['inline_keyboard'].insert(0, [audit])
                 if action=='srefresh':
                     return self.edit_card(msg,report,markup)
                 return self.send(chat,report,markup)
@@ -3505,8 +3943,8 @@ class Bot:
                 return self.send(chat, holders_text(self.scanner.gmgn_query('holders', arg)))
             if action == 'snipers':
                 return self.send(chat, self.scanner.current_snipers(arg) +
-                                 '\nParticipación actual del suministro en carteras etiquetadas. GMGN: hasta 100 carteras; Aser: solo lecturas completas y recientes. No mide las compras al lanzamiento.\n' +
-                                 f'Consulta/caché de hasta 60 s · {stamp(time.time())}')
+                                 '\nParticipación actual en carteras etiquetadas por GMGN, Solana Tracker o ASER. ≥ indica un mínimo en una muestra parcial.\n' +
+                                 f'Consulta/caché de hasta 90 s · {stamp(time.time())}')
         except DeliveryRetryError:
             raise
         except DataError as error:
@@ -3539,20 +3977,17 @@ class Bot:
         print('Bot iniciado. Pulsa Ctrl+C para detenerlo.', flush=True)
         offset = self.scanner.store.offset()
         next_prune = time.monotonic() + 86400
-        backoff = 2
         while True:
             try:
                 updates = self.api('getUpdates', {'offset': offset, 'timeout': 25,
                                    'allowed_updates': ['message', 'callback_query']})
-                backoff = 2
             except RateLimitError as error:
                 print('Telegram pide esperar ' + str(int(error.retry_after)) + ' s.', flush=True)
                 time.sleep(min(max(error.retry_after, 1), 300))
                 continue
             except DataError as error:
-                print(f'Servicio temporalmente no disponible: {error} Reintento en {backoff} s.', flush=True)
-                time.sleep(backoff)
-                backoff = min(backoff * 2, 30)
+                print('Servicio temporalmente no disponible: ' + str(error) + ' Reintento en 10 s.', flush=True)
+                time.sleep(10)
                 continue
             for update in updates or []:
                 try:
@@ -3604,11 +4039,7 @@ def main():
     try:
         Bot(token, scanner, allowed).run()
     except KeyboardInterrupt:
-        print('Bot detenido.', flush=True)
-    finally:
-        scanner._optional_pool.shutdown(wait=False, cancel_futures=True)
-        with store.lock:
-            store.db.close()
+        print('Bot detenido.')
 
 
 if __name__ == '__main__':
