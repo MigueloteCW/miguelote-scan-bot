@@ -1472,7 +1472,7 @@ class Scanner:
         risks = [esc(r['name'],90) for r in report.get('risks') or [] if isinstance(r,dict)
                  and r.get('level') in ('warn','danger') and isinstance(r.get('name'),str)]
         lines += (sales[:1] + ['⚠️ RugCheck · '+risk for risk in risks[:3]]) or ['Sin avisos verificables en las fuentes consultadas.']
-        lines += ['', f'<a href="https://rugcheck.xyz/tokens/{mint}">Informe RugCheck</a> · <a href="https://solscan.io/token/{mint}">Contrato en Solscan</a>', stamp(time.time())]
+        lines += ['', f'<a href="{rugcheck_url(mint)}">Informe RugCheck</a> · <a href="https://solscan.io/token/{mint}">Contrato en Solscan</a>', stamp(time.time())]
         return '\n'.join(lines)
 
     def current_snipers(self, mint):
@@ -2165,6 +2165,11 @@ def aser_report(mint,data):
     return '\n'.join(lines)
 
 
+def rugcheck_url(mint):
+    """El informe se identifica por el contrato del token, incluso si cambia el par."""
+    return 'https://rugcheck.xyz/tokens/' + urllib.parse.quote(mint, safe='')
+
+
 def keyboard(mint, pool, chain='solana', ref=None):
     def action(label, verb):
         data = f'{verb}:{chain}:{mint}'
@@ -2198,6 +2203,7 @@ def keyboard(mint, pool, chain='solana', ref=None):
     if links:
         rows.append(links)
     if chain == 'solana':
+        rows.insert(0, [{'text': 'RugCheck', 'url': rugcheck_url(mint), 'style': 'primary'}])
         rows.append([action('ASER', 'aser'), action('Investigar','investigar')])
     rows.append([action('Actualizar','refresh')])
     return {'inline_keyboard':rows}
@@ -3474,7 +3480,7 @@ class Bot:
                                           [{'text':'Quick Intel (web)','url':'https://app.quickintel.io/scanner'}]]}
                 if chain=='solana':
                     markup['inline_keyboard'].append([{'text':'RugCheck (web)',
-                      'url':'https://rugcheck.xyz/tokens/'+urllib.parse.quote(arg,safe='')}])
+                      'url':rugcheck_url(arg)}])
                 if action=='srefresh':
                     return self.edit_card(msg,report,markup)
                 return self.send(chat,report,markup)
