@@ -34,6 +34,7 @@ USER_AGENT = 'MigueloteScan/1.0'
 SCORE_OK = 70
 SCORE_WARN = 40
 CAPTION_LIMIT = 1024  # pie de foto de Telegram, en unidades UTF-16
+PHOTO_TTL = 24 * 3600  # reserva por contrato si la fuente pierde calidad
 RETAIN_METRIC_SECONDS = 300  # máximo al recuperar una lectura omitida en una actualización
 DEX_APPROVAL_TTL = 24 * 3600  # solo perfiles aprobados, por red y contrato
 DEX_ORDER_BUDGET = 55  # peticiones por minuto, por debajo de las 60 de /orders/v1
@@ -394,6 +395,8 @@ class Store:
                             (time.time() - days * 86400,))
             self.db.execute("DELETE FROM state WHERE key GLOB 'dex-approved:*' AND updated < ?",
                             (time.time() - DEX_APPROVAL_TTL,))
+            self.db.execute("DELETE FROM state WHERE key GLOB 'token-photo:*' AND updated < ?",
+                            (time.time() - PHOTO_TTL,))
             self.db.commit()
 
     def reference(self, data=None, key=None):
@@ -1045,9 +1048,16 @@ class Scanner:
             else:
                 tasks[self._optional_pool.submit(probe_image_size, url)] = url
         if tasks:
-            # Los PNG del catálogo se descargan enteros aquí y se reutilizan al enviar.
-            has_coin_png = any(url in COIN_LOGO_URLS for url in tasks.values())
-            done, slow = wait(tasks, timeout=5.3 if has_coin_png else 2.3)
+            # Los logos del catálogo y los XL se descargan una sola vez. Si a los
+            # 2,3 s solo hay miniaturas, damos margen a esas descargas concretas.
+            done, slow = wait(tasks, timeout=2.3)
+            larger = {f for f in slow if tasks[f] in COIN_LOGO_URLS or dex_xl(tasks[f])}
+            if (larger and not any(good_photo(size) for size in sizes.values())
+                    and not any(good_photo(f.result()) for f in done
+                                if not f.cancelled() and f.exception() is None)):
+                late, _ = wait(larger, timeout=3)
+                done.update(late)
+                slow.difference_update(late)
             for item in slow:
                 item.cancel()
             for item in done:
@@ -1059,12 +1069,7 @@ class Scanner:
                 sizes[url] = size
                 self.cache[('image_size', url)] = (time.time(), size)
         def score(url):
-            size = sizes.get(url)
-            tier, pixels = image_quality(size)
-            # A resolución comparable preferimos un banner grande de DexScreener.
-            if size and size[0] >= 1200 and size[0] >= size[1] * 1.65 and dex_image(url):
-                pixels *= 1.5
-            return tier, pixels
+            return photo_score(url, sizes.get(url))
         ranked = sorted(urls, key=score, reverse=True)
         return ranked, score(ranked[0])[0] >= 2
 
@@ -1158,7 +1163,7 @@ class Scanner:
                 except (ValueError, OSError, http.client.HTTPException):
                     pass
         urls = list(dict.fromkeys(url for url in map(token_image_url, urls) if url))
-        urls.append('https://dd.dexscreener.com/ds-data/tokens/solana/' + mint + '.png?size=lg')
+        urls.append(dex_contract_logo('solana', mint))
         self.cache[key] = (time.time(), urls)
         return urls
 
@@ -3134,10 +3139,38 @@ def _coin_png(url, hour):
     return data
 
 
+@lru_cache(maxsize=8)
+def _dex_xl_bytes(url, slot):
+    # El CDN redirige por contrato. Verificamos el archivo, no solo el nombre "xl".
+    data = _read_image(url, 2 * 1024 * 1024)
+    if not good_photo(image_dimensions(data)):
+        raise DataError('DexScreener no devolvió un logo grande.')
+    return data
+
+
 def _image_bytes(url):
     if url in COIN_LOGO_URLS:
         return _coin_png(url, int(time.time() // 3600))
+    if dex_xl(url):
+        return _dex_xl_bytes(url, int(time.time() // 1800))
     return _read_image(url, MAX_SOURCE_BYTES)
+
+
+def _dex_photo(image, size):
+    """Para la ficha, empaqueta el WebP estático como PNG sin escalar ni recortar."""
+    if not image.startswith(b'RIFF') or size[0] * size[1] > 2_000_000:
+        return image
+    try:
+        from io import BytesIO
+        from PIL import Image
+        with Image.open(BytesIO(image), formats=['WEBP']) as src:
+            if src.size == size and not getattr(src, 'is_animated', False):
+                out = BytesIO()
+                src.save(out, format='PNG', compress_level=2)
+                return out.getvalue()
+    except (ImportError, OSError, ValueError, SyntaxError, KeyError):
+        pass
+    return image
 
 
 def photo_form(payload):
@@ -3150,6 +3183,8 @@ def photo_form(payload):
     if field == 'photo':
         if max(size) > 20 * min(size):
             raise DataError('Imagen demasiado alargada.')
+        if dex_xl(url) or dex_image(url):
+            image = _dex_photo(image, size)
         image = _photo_copy(image, size)
     else:
         # Se manda la descarga íntegra con extensión controlada, nunca un archivo arbitrario.
@@ -3178,6 +3213,17 @@ def photo_form(payload):
     return b''.join(fields), {'Content-Type': 'multipart/form-data; boundary=' + boundary}
 
 
+def dex_contract_logo(chain, mint):
+    if valid_contract(mint) and isinstance(chain, str) and re.fullmatch(r'[a-z0-9-]{1,40}', chain):
+        return f'https://dd.dexscreener.com/ds-data/tokens/{chain}/{normalized(mint)}.png?size=xl'
+    return None
+
+
+def dex_xl(url):
+    return bool(isinstance(url, str) and re.fullmatch(
+        r'https://dd\.dexscreener\.com/ds-data/tokens/[a-z0-9-]{1,40}/[a-zA-Z0-9]{32,66}\.png\?size=xl', url))
+
+
 def dex_image(url):
     # Solo se ajustan rutas públicas del servicio de imágenes de DexScreener.
     return bool(isinstance(url, str) and re.fullmatch(
@@ -3185,6 +3231,8 @@ def dex_image(url):
 
 
 def dex_large(url):
+    if isinstance(url, str) and url.endswith('?size=lg') and dex_xl(url[:-2] + 'xl'):
+        return url[:-2] + 'xl'
     if not dex_image(url):
         return None
     parts = urllib.parse.urlsplit(url)
@@ -3228,7 +3276,7 @@ IMAGE_ACCEPT = 'image/jpeg,image/png,image/webp,image/gif'
 
 
 def probe_image_size(url):
-    if url in COIN_LOGO_URLS:
+    if url in COIN_LOGO_URLS or dex_xl(url):
         try:
             return image_dimensions(_image_bytes(url))
         except DataError:
@@ -3251,6 +3299,19 @@ def image_quality(size):
     if w*h > MAX_SOURCE_PIXELS:
         return (0, 0)
     return (2 if max(w,h) >= 3840 and min(w,h) >= 2160 else 1), w*h
+
+
+def good_photo(size):
+    return bool(isinstance(size, (list, tuple)) and len(size) == 2
+                and all(type(n) is int for n in size) and image_quality(size)[0]
+                and max(size) >= 640 and min(size) >= 320)
+
+
+def photo_score(url, size):
+    tier, pixels = image_quality(size)
+    if tier and size[0] >= 1200 and size[0] >= size[1] * 1.65 and dex_image(url):
+        pixels *= 1.5
+    return tier, pixels
 
 
 def token_image_url(value):
@@ -3845,6 +3906,7 @@ def icon_markup(payload, ids):
 class Bot:
     def __init__(self, token, scanner, allowed=None):
         self.token, self.scanner = token, scanner
+        self._photo_namespace = hashlib.sha256(str(token).encode()).hexdigest()[:16]
         self.allowed = allowed or set()
         self.last_request = {}
         self.last_checks = {}
@@ -3917,33 +3979,119 @@ class Bot:
             payload['reply_markup'] = markup
         return self.api('sendMessage', payload)
 
+    def _photo_key(self, card):
+        chain, mint = card.get('chain'), card.get('mint')
+        if not dex_contract_logo(chain, mint):
+            return None
+        return f'token-photo:{self._photo_namespace}:{chain}:{normalized(mint)}'
+
+    def _best_photo(self, key):
+        if not key:
+            return None
+        try:
+            entry = obj(json.loads(self.scanner.store.get(key) or '{}'))
+            if (0 <= time.time() - entry['saved'] < PHOTO_TTL and image_url(entry['url'])
+                    and isinstance(entry['file_id'], str) and entry['file_id'] and good_photo(entry['size'])):
+                return entry
+        except (sqlite3.Error, ValueError, TypeError, KeyError, AttributeError):
+            pass
+        return None
+
+    def _confirm_photo(self, chat, card, result):
+        # Usamos las dimensiones que devuelve Telegram, sin confiar en el nombre
+        # del archivo ni en el orden de su lista de tamaños.
+        key = self._photo_key(card)
+        if not key or not image_url(card.get('photo_source')):
+            return
+        photos = obj(result).get('photo')
+        if not isinstance(photos, list):
+            return
+        sizes = [(p['width'], p['height'], p['file_id']) for p in photos
+                 if isinstance(p, dict) and isinstance(p.get('file_id'), str) and p['file_id']
+                 and all(type(p.get(k)) is int and p[k] > 0 for k in ('width', 'height'))]
+        if not sizes:
+            return
+        w, h, file_id = max(sizes, key=lambda x: x[0]*x[1])
+        reused = card.pop('photo_reused', False)
+        if chat in self.last_checks:
+            status, details = self.last_checks[chat]
+            if card['mint'] in details:
+                details = details.split('\nFoto en Telegram · ')[0]
+                self.last_checks[chat] = status, details + f'\nFoto en Telegram · {w} × {h} px'
+        if reused or not good_photo((w, h)):
+            return  # El plazo de la reserva no se renueva en cada uso.
+        source = card['photo_source']
+        saved = self._best_photo(key)
+        if saved and photo_score(saved['url'], saved['size']) > photo_score(source, (w,h)):
+            return
+        try:
+            self.scanner.store.put(key, json.dumps({'url':source, 'file_id':file_id,
+                                    'size':[w,h], 'saved':time.time()}))
+        except sqlite3.Error:
+            pass  # La ficha ya se envió.
+
     def send_card(self, chat, text, markup, logo, fallback=None, last_resort=None, attempted=None, project=None):
         attempted = set() if attempted is None else attempted
         logos = logo if isinstance(logo, list) else [logo]
+        snapshot = obj(obj(self._delivery_snapshot).get('value'))
+        key = self._photo_key(snapshot)
+        saved = self._best_photo(key)
+        xl = dex_contract_logo(snapshot['chain'], snapshot['mint']) if key else None
+        # También en fichas con logo de GMGN. Su presencia no garantiza resolución.
+        if xl and not any(dex_image(url) for url in logos) and not saved:
+            logos = [xl, *logos]
+        cache = getattr(self.scanner, 'cache', {})
+        def measured(url):
+            return cache.get(('image_size', url), (0, None))[1]
         if self.scanner and hasattr(self.scanner, 'rank_images'):
             logos, sharp = self.scanner.rank_images(logos)
+            if xl and xl not in logos and not saved and not any(good_photo(measured(u)) for u in logos):
+                logos, sharp = self.scanner.rank_images([xl, *logos])
             if not sharp and fallback:
                 logos, _ = self.scanner.rank_images(logos + fallback())
                 fallback = None
         caption = photo_caption(text)
-        snapshot = obj(obj(self._delivery_snapshot).get('value'))
-        for url in logos:
-            if not image_url(url) or url in attempted:
+        choices = [(u, None) for u in logos if image_url(u)]
+        if saved and caption is not None:
+            # Probar primero las fuentes que mejoran la foto confirmada. Antes
+            # de bajar a una miniatura, reutilizar la foto con la ficha nueva.
+            score = photo_score(saved['url'], saved['size'])
+            pos = next((i for i,(u,_) in enumerate(choices)
+                        if photo_score(u, measured(u)) <= score), len(choices))
+            # Si el identificador ha caducado, intentar la fuente conocida en
+            # el mismo puesto. El conjunto attempted evita descargas duplicadas.
+            choices[pos:pos] = [(saved['url'], saved['file_id']), (saved['url'], None)]
+        for url, file_id in choices:
+            # Una descarga fallida no invalida el archivo que ya tiene Telegram.
+            if (file_id or url) in attempted:
                 continue
-            attempted.add(url)
+            attempted.add(file_id or url)
             snapshot['photo_source'] = url
+            snapshot.pop('photo_reused', None)
             payload = {'chat_id':chat, 'parse_mode':'HTML'}
             if markup:
                 payload['reply_markup'] = markup
             try:
+                if file_id:
+                    snapshot['photo_reused'] = True
+                    try:
+                        return self.api('sendPhoto', dict(payload, photo=file_id, caption=caption))
+                    except TelegramRequestError as error:
+                        if error.status != 400:
+                            raise
+                        snapshot.pop('photo_reused', None)
+                        try:
+                            self.scanner.store.delete(key)
+                        except sqlite3.Error:
+                            pass
+                        continue
                 if caption is None:
                     payload.update(text=text, link_preview_options=card_preview(url))
                     return self.api('sendMessage', payload)
                 payload.update(photo=url, caption=caption)
                 # Para una imagen medida, sube directamente los bytes de la versión elegida.
                 # Si el CDN falla al descargar, Telegram puede probar la URL.
-                hit = getattr(self.scanner, 'cache', {}).get(('image_size', url))
-                upload = bool(hit and hit[1])
+                upload = bool(measured(url)) or (saved is not None and saved['url'] == url)
                 try:
                     return self.api('sendPhoto', dict(payload, _upload_photo=True) if upload else payload)
                 except (DeliveryRetryError, RateLimitError):
@@ -4114,6 +4262,8 @@ class Bot:
         if snapshot:
             message_id = snapshot.get('message_id') or (result.get('message_id') if isinstance(result, dict) else None)
             if message_id:
+                if not snapshot.get('message_id'):
+                    self._confirm_photo(snapshot['chat'], snapshot['value'], result)
                 store.card_snapshot(snapshot['chat'], message_id, snapshot['value'])
         store.delete(key)
         return result
@@ -4397,6 +4547,8 @@ class Bot:
                         details += '\nConservados hasta 5 min · ' + ', '.join(current['retained'])
                     self.remember_check(chat, arg, fetched, details,
                                         chain if current['metrics']['dex_paid'] is None else None)
+                    if refreshing:
+                        self._confirm_photo(chat, dict(current, photo_reused=True), msg)
                 markup=self.network_keyboard(chat,arg,pair,user)
                 if refreshing:
                     result=self.edit_card(msg,text,markup)
@@ -4407,6 +4559,7 @@ class Bot:
                 project = (str(base.get('name') or 'Token'), str(base.get('symbol') or '?'), pair.get('chainId') or chain)
                 result=self.send_card(chat,text,markup,logos,project=project)
                 if isinstance(result,dict) and result.get('message_id'):
+                    self._confirm_photo(chat, current, result)
                     self.scanner.store.card_snapshot(chat,result['message_id'],current)
                 return result
             if action=='investigar':
