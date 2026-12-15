@@ -24,6 +24,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from decimal import Decimal
 from email.utils import parsedate_to_datetime
+from functools import lru_cache
 
 ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
 NA = 'No disponible'
@@ -66,6 +67,57 @@ NATIVE_COINS = {
     'BNB': ('BNB', 'binancecoin', 'bnb-binance-coin'),
 }
 NATIVE_ALIASES = {'RIPPLE':'XRP', 'BITCOIN':'BTC', 'SOLANA':'SOL', 'TRON':'TRX', 'ETHEREUM':'ETH'}
+
+# CoinPaprika identifica cada activo como símbolo-nombre. Crypto Logos usa
+# nombre-símbolo. Solo enlazamos identidades coincidentes en ambos catálogos
+# o equivalencias explícitas. Nunca se busca un logo solo por ticker.
+COIN_LOGO_FILES = {
+    coin_id: name + '-' + symbol
+    for coin_id in """
+    sol-solana btc-bitcoin eth-ethereum xrp-xrp trx-tron shib-shiba-inu
+    zec-zcash doge-dogecoin xmr-monero ada-cardano xlm-stellar bch-bitcoin-cash
+    near-near-protocol ltc-litecoin avax-avalanche sui-sui tao-bittensor algo-algorand
+    icp-internet-computer etc-ethereum-classic kas-kaspa atom-cosmos stx-stacks
+    dash-dash vet-vechain fil-filecoin apt-aptos bsv-bitcoin-sv tia-celestia sei-sei
+    xtz-tezos dcr-decred ar-arweave qrl-quantum-resistant-ledger neo-neo xec-ecash
+    ckb-nervos-network qtum-qtum tfuel-theta-fuel dgb-digibyte dydx-dydx-chain
+    eos-eos ark-ark enj-enjin-coin astr-astar xno-nano sc-siacoin ont-ontology
+    lsk-lisk xvg-verge rose-oasis-network steem-steem flow-flow ardr-ardor
+    etn-electroneum ctxc-cortex zil-zilliqa ethw-ethereum-pow strax-stratis
+    waves-waves one-harmony rvn-ravencoin meta-metadium pokt-pocket-network
+    ela-elastos core-core-dao ewt-energy-web-token vite-vite mona-monacoin
+    xem-nem glmr-moonbeam nim-nimiq pivx-pivx wan-wanchain scrt-secret kda-kadena
+    vsys-v-systems beam-beam btx-bitcore xwc-whitecoin ftm-fantom kmd-komodo
+    btg-bitcoin-gold vtc-vertcoin btcz-bitcoinz polis-polis nuls-nuls sky-skycoin
+    bts-bitshares sys-syscoin xpm-primecoin part-particl ftc-feathercoin
+    xby-xtrabytes lto-lto-network nxs-nexus ksm-kusama ever-everscale gbyte-obyte
+    lcc-litecoin-cash grs-groestlcoin ppc-peercoin grin-grin ae-aeternity
+    veil-veil xym-symbol bcd-bitcoin-diamond nmc-namecoin act-achain
+    mwc-mimblewimblecoin klay-klaytn wgr-wagerr ryo-ryo-currency ok-okcash
+    via-viacoin emc-emercoin
+    """.split()
+    for symbol, name in [coin_id.split('-', 1)]
+}
+COIN_LOGO_FILES.update({
+    'bnb-binance-coin': 'bnb-bnb', 'dot-polkadot': 'polkadot-new-dot',
+    'hbar-hedera-hashgraph': 'hedera-hbar', 'cro-cryptocom-chain': 'cronos-cro',
+    'inj-injective-protocol': 'injective-inj', 'flr-flare-network': 'flare-flr',
+    'miota-iota': 'iota-iota', 'theta-theta-token': 'theta-network-theta',
+    'egld-elrond': 'multiversx-egld-egld', 'mina-mina-protocol': 'mina-mina',
+    'cspr-casper-network': 'casper-cspr', 'iost-iost': 'iostoken-iost',
+    'xch-chia-': 'chia-network-xch', 'efyt-ergo': 'ergo-erg',
+    'hive-hive': 'hive-blockchain-hive', 'luna-terra': 'terra-luna-lunc',
+})
+COIN_LOGO_BASES = ('https://cryptologos.cc/logos/', 'https://logos.cryptologos.io/')
+COIN_LOGO_URLS = frozenset(base + stem + '-logo.png'
+                          for stem in COIN_LOGO_FILES.values() for base in COIN_LOGO_BASES)
+
+
+def coin_logos(coin_id, symbol):
+    stem = COIN_LOGO_FILES.get(coin_id)
+    if not stem or stem.rsplit('-', 1)[1] != symbol.lower():
+        return []
+    return [base + stem + '-logo.png' for base in COIN_LOGO_BASES]
 
 
 class DataError(Exception):
@@ -570,7 +622,7 @@ class Scanner:
         hit = self.cache.get(key)
         if hit and time.time() - hit[0] < 30:
             return hit[1]
-        logos = []
+        logos = coin_logos(paprika, symbol)
         try:
             if not gecko:
                 raise DataError('Cotización vía CoinPaprika.')
@@ -583,6 +635,9 @@ class Scanner:
             cap, volume = coin.get('market_cap'), coin.get('total_volume')
             variation, ath = coin.get('price_change_percentage_24h'), coin.get('ath')
             if image_url(coin.get('image')):
+                # "original" también puede ser menor que "large". Medimos las dos.
+                if re.fullmatch(r'https://(?:coin-images|assets)\.coingecko\.com/coins/images/\d+/(?:thumb|small|large)/[^/#]+', coin['image']):
+                    logos.append(re.sub(r'/(?:thumb|small|large)/', '/original/', coin['image'], count=1))
                 logos.append(coin['image'])
             source = 'CoinGecko'
         except DataError:
@@ -990,7 +1045,9 @@ class Scanner:
             else:
                 tasks[self._optional_pool.submit(probe_image_size, url)] = url
         if tasks:
-            done, slow = wait(tasks, timeout=2.3)
+            # Los PNG del catálogo se descargan enteros aquí y se reutilizan al enviar.
+            has_coin_png = any(url in COIN_LOGO_URLS for url in tasks.values())
+            done, slow = wait(tasks, timeout=5.3 if has_coin_png else 2.3)
             for item in slow:
                 item.cancel()
             for item in done:
@@ -3051,17 +3108,42 @@ def _photo_copy(image, size):
     raise DataError('La imagen supera el tamaño admitido por Telegram.')
 
 
-def photo_form(payload):
-    field = 'document' if 'document' in payload else 'photo'
-    url = payload[field]
+def _read_image(url, limit):
     if not public_https(url):
         raise DataError('Origen de foto no disponible.')
     try:
         req = urllib.request.Request(url, headers={'User-Agent': USER_AGENT, 'Accept': IMAGE_ACCEPT})
         with IMAGE_OPENER.open(req, timeout=5) as response:
-            image = response.read(MAX_SOURCE_BYTES + 1)
+            image = response.read(limit + 1)
     except (OSError, ValueError, http.client.HTTPException):
         raise DataError('No se pudo descargar la foto.') from None
+    if len(image) > limit:
+        raise DataError('La imagen supera el tamaño admitido.')
+    return image
+
+
+@lru_cache(maxsize=16)
+def _coin_png(url, hour):
+    """Solo logos de catálogo. Como máximo 16 MiB y sin almacenar errores."""
+    data = _read_image(url, 1024 * 1024)
+    if not data.startswith(b'\x89PNG\r\n\x1a\n') or not data.endswith(b'IEND\xaeB\x60\x82'):
+        raise DataError('Logo incompleto o no disponible.')
+    size = image_dimensions(data)
+    if not image_quality(size)[0] or min(size) < 512:
+        raise DataError('Logo de catálogo sin resolución suficiente.')
+    return data
+
+
+def _image_bytes(url):
+    if url in COIN_LOGO_URLS:
+        return _coin_png(url, int(time.time() // 3600))
+    return _read_image(url, MAX_SOURCE_BYTES)
+
+
+def photo_form(payload):
+    field = 'document' if 'document' in payload else 'photo'
+    url = payload[field]
+    image = _image_bytes(url)
     size = image_dimensions(image)
     if len(image) > MAX_SOURCE_BYTES or not size or min(size) < 1 or size[0] * size[1] > MAX_SOURCE_PIXELS:
         raise DataError('Formato o tamaño de foto no admitido.')
@@ -3146,6 +3228,11 @@ IMAGE_ACCEPT = 'image/jpeg,image/png,image/webp,image/gif'
 
 
 def probe_image_size(url):
+    if url in COIN_LOGO_URLS:
+        try:
+            return image_dimensions(_image_bytes(url))
+        except DataError:
+            return None
     # Las URLs de imagen las controla el creador del token: nunca se consultan hosts internos.
     if not public_https(url):
         return None
@@ -3893,11 +3980,11 @@ class Bot:
             if latest and latest.isdigit():
                 message_id = int(latest)
         if type(message_id) is not int:
-            return self.send(chat, 'Responde a la ficha del contrato con /foto.')
+            return self.send(chat, 'Responde a la ficha de la moneda o del contrato con /foto.')
         saved = obj(store.card_snapshot(chat, message_id))
         url = saved.get('photo_source')
         if not image_url(url):
-            return self.send(chat, 'No tengo la imagen de esa ficha. Vuelve a enviar el contrato y responde con /foto.')
+            return self.send(chat, 'No tengo la imagen de esa ficha. Vuelve a enviar el símbolo o el contrato y responde con /foto.')
         now = time.monotonic()
         if now - self.last_request.get(('foto', user), -100) < 5:
             return self.send(chat, 'Espera unos segundos antes de pedir otra foto.')
@@ -4127,12 +4214,19 @@ class Bot:
                 return self.send(chat, 'Varias monedas comparten ese identificador. Envía el nombre completo con $ y sin espacios.')
             if asset:
                 self.last_request[('ticker',user)] = time.monotonic()
-                symbol, name, _, _, chain = asset
+                symbol, name, _, coin_id, chain = asset
                 try:
                     native, logos = self.scanner.native_card(asset)
                 except DataError:
                     return self.send(chat, f'La cotización de {esc(name)} (${esc(symbol)}) no está disponible ahora. Inténtalo más tarde.')
-                return self.send_card(chat, native, None, logos, project=(name, symbol, chain))
+                # Igual que en los contratos, /foto debe recuperar exactamente la
+                # fuente que se pudo enviar, incluso tras un reintento de Telegram.
+                current = {'coin_id': coin_id}
+                self._delivery_snapshot = {'chat': chat, 'value': current}
+                result = self.send_card(chat, native, None, logos, project=(name, symbol, chain))
+                if isinstance(result, dict) and result.get('message_id'):
+                    self.scanner.store.card_snapshot(chat, result['message_id'], current)
+                return result
             try:matches=self.scanner.search_ticker(arg)
             except DataError as error:return self.send(chat,esc(str(error),200))
             if len(matches)==1:
