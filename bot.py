@@ -357,6 +357,8 @@ class Store:
         key = f'card:{chat}:{message_id}'
         if value is not None:
             self.put(key, json.dumps(value))
+            if isinstance(chat, int) and chat > 0 and type(message_id) is int:
+                self.put(f'card:{chat}:latest', str(message_id))
             return None
         value = self.get(key)
         return json.loads(value) if value else None
@@ -405,6 +407,25 @@ GECKO_NETWORKS = {'solana':'solana','ethereum':'eth','bsc':'bsc','base':'base',
                   'arbitrum':'arbitrum','polygon':'polygon_pos','avalanche':'avax',
                   'optimism':'optimism','fantom':'ftm','ton':'ton','sui':'sui',
                   'tron':'tron','hyperevm':'hyperevm'}
+
+
+# La primera entrada de cada red es la ruta de /contracts. El perfil de la
+# moneda puede usar un identificador nuevo (p. ej. bnb-bnb para BEP20).
+PAPRIKA_PLATFORMS = {
+    'solana': ('sol-solana',), 'ethereum': ('eth-ethereum',),
+    'bsc': ('bnb-binance-coin', 'bnb-bnb'), 'base': ('base-base',),
+    'arbitrum': ('arb-arbitrum',), 'optimism': ('op-optimism',),
+    'polygon': ('matic-polygon', 'pol-polygon-ecosystem-token'),
+    'avalanche': ('avax-avalanche',), 'fantom': ('ftm-fantom',),
+    'ton': ('toncoin-the-open-network',), 'sui': ('sui-sui',), 'tron': ('trx-tron',),
+    'celo': ('celo-celo',), 'cronos': ('cro-cryptocom-chain', 'cro-cronos'),
+    'linea': ('linea-linea',), 'mantle': ('mnt-mantle',), 'gnosis': ('gno-gnosis',),
+    'zksync': ('zksync-zksync', 'zk-zksync'), 'berachain': ('bera-berachain',),
+    'scroll': ('scr-scroll',), 'sonic': ('s-sonic',), 'metis': ('metis-metis-token',),
+    'aurora': ('aurora-aurora',), 'pulsechain': ('pls-pulsechain',),
+    'sei': ('sei-sei',), 'fuse': ('fuse-fuse-network',), 'merlin': ('merl-merlin-chain',),
+    'evmos': ('evmos-evmos',), 'hyperevm': ('hype-hyperliquid',),
+}
 
 
 class Scanner:
@@ -893,66 +914,127 @@ class Scanner:
         if pct is None or not 0<=pct<=100:raise DataError('Snipers no disponibles en Aser.')
         return f'🎯 Snipers: {pct:.2f}% (Aser)'
 
-    def images(self, mint, info):
-        urls=[]
+    def coinpaprika_logo(self, mint):
+        """Solo se acepta la ficha que confirma la dirección en la plataforma solicitada."""
+        chain = canonical_chain(self.chain)
+        platforms = PAPRIKA_PLATFORMS.get(chain)
+        if not platforms or not valid_contract(mint):
+            return None
+        address = normalized(mint)
+        key = ('coinpaprika_logo', chain, address)
+        cached = self.cache.get(key)
+        if cached and time.time() - cached[0] < (3600 if cached[1] else 600):
+            return cached[1]
+        if time.monotonic() < self.cache.get(('coinpaprika_pause',), 0):
+            return None
+        root = 'https://api.coinpaprika.com/v1/'
+        logo = None
         try:
-            metadata=self.aser(mint)
-            urls.append(metadata.get('image'))
+            # La API redirige al ticker. No hay búsquedas aproximadas por símbolo.
+            ticker = obj(self.transport(root + 'contracts/' + platforms[0] + '/' + address,
+                                        timeout=self._time_left(2.5)))
+            coin_id = ticker.get('id')
+            if (isinstance(coin_id, str) and re.fullmatch(r'[a-z0-9][a-z0-9_-]{1,140}', coin_id)
+                    and ticker.get('contract_active') is not False):
+                coin = obj(self.transport(root + 'coins/' + coin_id, timeout=self._time_left(2.5)))
+                contracts = coin.get('contracts')
+                rows = contracts if isinstance(contracts, list) and contracts else [coin]
+                matches = any(isinstance(c, dict) and c.get('platform') in platforms
+                              and same_token(c.get('contract'), address)
+                              and str(c.get('type', '')).upper() != 'BEP2' for c in rows)
+                url = coin.get('logo')
+                if (coin.get('id') == coin_id and coin.get('is_active') is not False
+                        and matches and image_url(url)
+                        and urllib.parse.urlsplit(url).hostname == 'static.coinpaprika.com'):
+                    logo = url
+        except RateLimitError as error:
+            self.cache[('coinpaprika_pause',)] = time.monotonic() + error.retry_after
+            return None
         except DataError:
             pass
+        self.cache[key] = (time.time(), logo)
+        return logo
+
+    def images(self, mint, info):
+        urls = []
+        try:
+            rows = [p for p in self.dex_pairs(mint) if p.get('chainId') == self.chain
+                    and same_token(obj(p.get('baseToken')).get('address'), mint)]
+            rows.sort(key=lambda p: number(obj(p.get('liquidity')).get('usd')) or 0, reverse=True)
+            for row in rows:
+                meta = obj(row.get('info'))
+                urls.extend((meta.get('header'), meta.get('imageUrl')))
+        except DataError:
+            pass
+        # Muchos pares del mismo token repiten la misma URL.
+        urls = list(dict.fromkeys(u for u in map(token_image_url, urls) if u))[:4]
         urls.append(info.get('logo'))
         try:
-            rows=[p for p in self.dex_pairs(mint) if p['chainId']==self.chain]
-            rows.sort(key=lambda p:number((p.get('liquidity') or {}).get('usd')) or 0,reverse=True)
-            for row in rows:
-                meta=row.get('info') or {}
-                urls.extend((meta.get('imageUrl'), meta.get('header')))
+            urls.append(self.aser(mint).get('image'))
         except DataError:
             pass
-        return list(dict.fromkeys(u for u in map(token_image_url, urls) if u))[:6]
+        return image_candidates(urls)
 
-    def rank_images(self,urls):
-        urls=list(dict.fromkeys(u for u in urls if image_url(u)))[:10]
-        def measure(url):
-            key=('image_size',url);hit=self.cache.get(key)
-            if hit and time.time()-hit[0]<(3600 if hit[1] else 120):return hit[1]
-            size=probe_image_size(url)
-            self.cache[key]=(time.time(),size)
-            return size
-        if not urls:return [],False
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            sizes=list(pool.map(measure,urls))
-        ranked=sorted(zip(urls,sizes),key=lambda item:image_quality(item[1]),reverse=True)
-        return [u for u,_ in ranked], any(image_quality(size)[0] >= 2 for size in sizes)
+    def rank_images(self, urls):
+        """Se mide una sola vez, después de reunir los candidatos de todas las fuentes."""
+        urls = image_candidates(urls)[:16]
+        if not urls:
+            return [], False
+        sizes = {}
+        tasks = {}
+        for url in urls:
+            key = ('image_size', url)
+            hit = self.cache.get(key)
+            if hit and time.time() - hit[0] < (3600 if hit[1] else 90):
+                sizes[url] = hit[1]
+            else:
+                tasks[self._optional_pool.submit(probe_image_size, url)] = url
+        if tasks:
+            done, slow = wait(tasks, timeout=2.3)
+            for item in slow:
+                item.cancel()
+            for item in done:
+                url = tasks[item]
+                try:
+                    size = item.result()
+                except Exception:
+                    size = None
+                sizes[url] = size
+                self.cache[('image_size', url)] = (time.time(), size)
+        def score(url):
+            size = sizes.get(url)
+            tier, pixels = image_quality(size)
+            # A resolución comparable preferimos un banner grande de DexScreener.
+            if size and size[0] >= 1200 and size[0] >= size[1] * 1.65 and dex_image(url):
+                pixels *= 1.5
+            return tier, pixels
+        ranked = sorted(urls, key=score, reverse=True)
+        return ranked, score(ranked[0])[0] >= 2
 
-    def extra_images(self,mint):
+    def extra_images(self, mint, profiles=True):
         # Fallback metadata is cached independently from live market refreshes.
-        key=('image_metadata',self.chain,normalized(mint))
+        key=('image_metadata',self.chain,normalized(mint),profiles)
         hit=self.cache.get(key)
         if hit and time.time()-hit[0]<(3600 if hit[1] else 120):return hit[1]
         urls=[]
-        networks={'solana':'solana','ethereum':'eth','bsc':'bsc','base':'base',
-                  'arbitrum':'arbitrum','polygon':'polygon_pos','avalanche':'avax',
-                  'optimism':'optimism','fantom':'ftm','ton':'ton','sui':'sui',
-                  'tron':'tron','hyperevm':'hyperevm'}
-        network=networks.get(self.chain)
+        network = GECKO_NETWORKS.get(self.chain)
         if network and time.time()>=self.cache.get(('image_gt_pause',),0):
             try:
-                data=self.transport('https://api.geckoterminal.com/api/v2/networks/'+network+'/tokens/'+urllib.parse.quote(mint,safe='')+'/info',timeout=5)
+                data=self.transport('https://api.geckoterminal.com/api/v2/networks/'+network+'/tokens/'+urllib.parse.quote(mint,safe='')+'/info',timeout=self._time_left(3))
                 token=data.get('data') if isinstance(data,dict) else None
                 attr=token.get('attributes') if isinstance(token,dict) else None
                 if isinstance(attr,dict) and same_token(attr.get('address'),mint) and isinstance(token.get('id'),str) and token['id'].startswith(network+'_') and same_token(token['id'][len(network)+1:],mint):
                     sizes=attr.get('image') if isinstance(attr.get('image'),dict) else {}
-                    urls.extend([sizes.get('large'),attr.get('image_url')])
+                    urls.extend([sizes.get('original'),sizes.get('large'),attr.get('image_url')])
             except RateLimitError as error:
                 self.cache[('image_gt_pause',)]=time.time()+error.retry_after
             except DataError:pass
         # Recent profiles are only a fallback, never a complete token directory.
-        if not any(image_url(u) for u in urls) and time.time()>=self.cache.get(('dex_pause',),0):
+        if profiles and not any(image_url(u) for u in urls) and time.time()>=self.cache.get(('dex_pause',),0):
             profiles=self.cache.get(('image_dex_profiles',))
             if not profiles or time.time()-profiles[0]>=300:
                 try:
-                    data=self.transport('https://api.dexscreener.com/token-profiles/latest/v1',timeout=5)
+                    data=self.transport('https://api.dexscreener.com/token-profiles/latest/v1', timeout=self._time_left(2.5))
                     profiles=(time.time(),data if isinstance(data,list) else [])
                     self.cache[('image_dex_profiles',)]=profiles
                 except RateLimitError as error:
@@ -963,7 +1045,7 @@ class Scanner:
                     self.cache[('image_dex_profiles',)]=profiles
             for row in (profiles[1] if profiles else []):
                 if isinstance(row,dict) and row.get('chainId')==self.chain and same_token(row.get('tokenAddress'),mint):
-                    urls.append(row.get('icon'))
+                    urls.extend((row.get('header'), row.get('icon')))
         result=list(dict.fromkeys(u for u in urls if image_url(u)))[:4]
         self.cache[key]=(time.time(),result)
         return result
@@ -1971,13 +2053,12 @@ class Scanner:
         if chain == 'solana':
             jobs['token_report'] = (lambda: self.solana_report(mint), {})
         if not refreshing:
-            def images():
-                urls = self.images(mint, info)
-                if not urls:
-                    urls = self.extra_images(mint)
-                return self.rank_images(urls)[0]
-            jobs['images'] = (images, [])
-            if chain == 'solana' and not (pair.get('info') or {}).get('imageUrl') and not info.get('logo'):
+            meta = obj(pair.get('info'))
+            need_profile = not (meta.get('header') or meta.get('imageUrl') or info.get('logo'))
+            jobs['images'] = (lambda: self.images(mint, info), [])
+            jobs['coinpaprika_logo'] = (lambda: self.coinpaprika_logo(mint), None)
+            jobs['extra_images'] = (lambda: self.extra_images(mint, profiles=need_profile), [])
+            if chain == 'solana' and need_profile:
                 jobs['backup_images'] = (lambda: self.solana_logos(mint), [])
         results = self.optional_results(jobs)
         result = normalized_market(obj(results['activity']) or pair, mint)
@@ -1998,11 +2079,16 @@ class Scanner:
         result.update({key: results[key] for key in ('sniper_text', 'dev_sell_text')})
         sample = obj(results.get('holder_sample'))
         result['dex_paid'] = results['dex_paid']
-        logos = results.get('images', [])
-        if not refreshing and not logos:
-            meta = pair.get('info') or {}
-            logos = [url for url in (meta.get('header'), info.get('logo'), meta.get('imageUrl')) if image_url(url)]
-            logos = logos or results.get('backup_images', [])
+        logos = []
+        if not refreshing:
+            meta = obj(pair.get('info'))
+            more = obj(obj(result.get('activity_extra')).get('info'))
+            # Una miniatura no impide comprobar el resto de proveedores.
+            logos = image_candidates([meta.get('header'), more.get('header'),
+                                      meta.get('imageUrl'), more.get('imageUrl'),
+                                      info.get('logo'), lookup.get('logo'),
+                                      *results['images'], results['coinpaprika_logo'],
+                                      *results['extra_images'], *results.get('backup_images', [])])
         detail = obj(results.get('tracker'))
         tracker_token = obj(detail.get('token'))
         jupiter = obj(results.get('jupiter'))
@@ -2038,7 +2124,7 @@ class Scanner:
             if isinstance(metadata, dict):
                 result['project_metadata'] = {**(result.get('project_metadata') or {}), **metadata}
             url = token_image_url(metadata.get('image')) if isinstance(metadata, dict) else None
-            if url and url not in logos:
+            if not refreshing and url and url not in logos:
                 logos = [*logos, url]
         enriched = dict(result.get('gmgn_info') or info)
         pool = tracker_pool(detail, mint, result.get('pairAddress'))
@@ -2930,35 +3016,133 @@ def project_header(image, name, symbol, chain=None):
     return out.getvalue()
 
 
+# Admite también un PNG RGBA 3840 × 2160 sin comprimir. Límite local por memoria.
+MAX_SOURCE_BYTES = 36_000_000
+MAX_SOURCE_PIXELS = 20_000_000
+
+
+def _photo_copy(image, size):
+    """Solo adapta una copia si el archivo excede los límites de sendPhoto."""
+    if len(image) <= 10_000_000 and sum(size) <= 10000:
+        return image
+    try:
+        from io import BytesIO
+        from PIL import Image, ImageOps
+        with Image.open(BytesIO(image)) as src:
+            if src.size != size:
+                raise DataError('Tamaño de imagen inconsistente.')
+            scale = min(1., 9998 / sum(size))
+            if scale < 1:
+                src.thumbnail(tuple(max(1, int(n*scale)) for n in size), Image.Resampling.LANCZOS)
+            frame = ImageOps.exif_transpose(src) if src.getexif().get(274, 1) != 1 else src
+            if frame.mode in ('RGBA', 'LA') or 'transparency' in frame.info:
+                rgba = frame if frame.mode == 'RGBA' else frame.convert('RGBA')
+                frame = Image.new('RGB', rgba.size, 'white')
+                frame.paste(rgba, mask=rgba.getchannel('A'))
+            elif frame.mode != 'RGB':
+                frame = frame.convert('RGB')
+            for quality in (95, 88, 78):
+                out = BytesIO()
+                frame.save(out, 'JPEG', quality=quality)
+                if out.tell() <= 10_000_000:
+                    return out.getvalue()
+    except (ImportError, OSError, ValueError, SyntaxError, RuntimeError, OverflowError):
+        pass
+    raise DataError('La imagen supera el tamaño admitido por Telegram.')
+
+
 def photo_form(payload):
-    url = payload['photo']
+    field = 'document' if 'document' in payload else 'photo'
+    url = payload[field]
     if not public_https(url):
         raise DataError('Origen de foto no disponible.')
     try:
-        request = urllib.request.Request(url, headers={'User-Agent': USER_AGENT, 'Accept': 'image/*'})
-        with IMAGE_OPENER.open(request, timeout=4) as response:
-            image = response.read(10_000_001)
+        req = urllib.request.Request(url, headers={'User-Agent': USER_AGENT, 'Accept': IMAGE_ACCEPT})
+        with IMAGE_OPENER.open(req, timeout=5) as response:
+            image = response.read(MAX_SOURCE_BYTES + 1)
     except (OSError, ValueError, http.client.HTTPException):
         raise DataError('No se pudo descargar la foto.') from None
-    if len(image) > 10_000_000 or not image_dimensions(image):
+    size = image_dimensions(image)
+    if len(image) > MAX_SOURCE_BYTES or not size or min(size) < 1 or size[0] * size[1] > MAX_SOURCE_PIXELS:
         raise DataError('Formato o tamaño de foto no admitido.')
-    if payload.get('_project'):
+    if field == 'photo':
+        if max(size) > 20 * min(size):
+            raise DataError('Imagen demasiado alargada.')
+        image = _photo_copy(image, size)
+    else:
+        # Se manda la descarga íntegra con extensión controlada, nunca un archivo arbitrario.
         try:
-            image = project_header(image, *payload['_project'])
-        except (ImportError, OSError, ValueError, RuntimeError) as error:
-            print('Cabecera del proyecto: ' + type(error).__name__, flush=True)
+            from io import BytesIO
+            from PIL import Image
+        except ImportError:
+            pass
+        else:
+            try:
+                with Image.open(BytesIO(image), formats=['PNG', 'JPEG', 'WEBP', 'GIF']) as original:
+                    original.verify()
+            except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+                raise DataError('No se pudo validar la imagen.') from None
     kind = ('png' if image.startswith(b'\x89PNG') else 'jpeg' if image.startswith(b'\xff\xd8')
             else 'gif' if image.startswith(b'GIF') else 'webp')
-    boundary = os.urandom(20).hex()
+    boundary = uuid.uuid4().hex
     fields = []
     for key, value in payload.items():
-        if key in ('photo', '_upload_photo', '_project'):
+        if key == field or key.startswith('_'):
             continue
         value = value if isinstance(value, str) else json.dumps(value)
         fields.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n'.encode())
-    fields.extend([f'--{boundary}\r\nContent-Disposition: form-data; name="photo"; filename="token.{kind}"\r\nContent-Type: image/{kind}\r\n\r\n'.encode(),
+    fields.extend([f'--{boundary}\r\nContent-Disposition: form-data; name="{field}"; filename="token.{kind}"\r\nContent-Type: image/{kind}\r\n\r\n'.encode(),
                    image, f'\r\n--{boundary}--\r\n'.encode()])
     return b''.join(fields), {'Content-Type': 'multipart/form-data; boundary=' + boundary}
+
+
+def dex_image(url):
+    # Solo se ajustan rutas públicas del servicio de imágenes de DexScreener.
+    return bool(isinstance(url, str) and re.fullmatch(
+        r'https://cdn\.dexscreener\.com/cms/images/[A-Za-z0-9_-]+(?:\?[^#]*)?', url))
+
+
+def dex_large(url):
+    if not dex_image(url):
+        return None
+    parts = urllib.parse.urlsplit(url)
+    query = urllib.parse.parse_qs(parts.query, keep_blank_values=True)
+    if set(query) - {'width','height','quality','fit','format','anim'} or not all(
+            len(items) == 1 for items in query.values()):
+        return None
+    width = number(query.get('width', [0])[0])
+    height = number(query.get('height', [0])[0])
+    if not width or not height or min(width, height) < 1:
+        return None
+    if width == height and width <= 800:
+        target = (800, 800)
+    elif width == 3 * height and width <= 1500:
+        target = (1500, 500)
+    else:
+        return None
+    if width == target[0] and 'fit' not in query:
+        return None
+    # Sin recorte. El servidor aplica 200x200 por defecto si se omiten las medidas.
+    params = {'width':target[0], 'height':target[1], 'quality':95, 'format':'auto'}
+    if query.get('anim') == ['false']:
+        params['anim'] = 'false'
+    return parts._replace(query=urllib.parse.urlencode(params)).geturl()
+
+
+def image_candidates(values):
+    primary, reserves = [], []
+    for value in values:
+        url = token_image_url(value)
+        if not url:
+            continue
+        large = dex_large(url)
+        primary.append(large or url)
+        if large:
+            reserves.append(url)
+    return list(dict.fromkeys(primary + reserves))
+
+
+IMAGE_ACCEPT = 'image/jpeg,image/png,image/webp,image/gif'
 
 
 def probe_image_size(url):
@@ -2966,7 +3150,7 @@ def probe_image_size(url):
     if not public_https(url):
         return None
     try:
-        request = urllib.request.Request(url, headers={'User-Agent': USER_AGENT, 'Range': 'bytes=0-65535'})
+        request = urllib.request.Request(url, headers={'User-Agent': USER_AGENT, 'Accept': IMAGE_ACCEPT, 'Range': 'bytes=0-65535'})
         with IMAGE_OPENER.open(request, timeout=2) as response:
             return image_dimensions(response.read(65536))
     except (OSError, ValueError, http.client.HTTPException):
@@ -2974,9 +3158,12 @@ def probe_image_size(url):
 
 
 def image_quality(size):
-    if not size or min(size)<=0:return (0,0)
-    w,h=size
-    return (2 if max(w,h)>=3840 and min(w,h)>=2160 else 1), w*h
+    if not size or min(size) <= 0 or max(size) > 20 * min(size):
+        return (0, 0)
+    w, h = size
+    if w*h > MAX_SOURCE_PIXELS:
+        return (0, 0)
+    return (2 if max(w,h) >= 3840 and min(w,h) >= 2160 else 1), w*h
 
 
 def token_image_url(value):
@@ -3337,6 +3524,9 @@ def build_card_snapshot(mint, pair, fetched, info=None, previous=None):
     if old.get('chain') != chain or not same_token(old.get('mint'), mint):
         old = {}
     current['header'] = project_identity(mint, pair, info, fetched, old)
+    # Actualizar edita el pie de la foto. Conserva la dirección de esa misma foto.
+    if image_url(old.get('photo_source')):
+        current['photo_source'] = old['photo_source']
     if old:
         # Las fichas de la versión anterior guardaban algunos números en el primer nivel.
         cached = obj(old.get('metrics')) if 'metrics' in old else {
@@ -3492,6 +3682,7 @@ def holders_text(data):
 
 HELP = ('<b>Miguelote Scan · Multired</b>\n'
         'Pega un contrato, escribe $CHOP o utiliza /scan RED:CONTRATO. Ejemplo: base:0x…\n'
+        '/foto — responde a una ficha para recibir la imagen como archivo\n'
         '/chart — elegir DexScreener o DEXTools\n'
         '/holders CONTRATO — top holders GMGN\n'
         '/snipers CONTRATO — participación actual\n'
@@ -3615,17 +3806,17 @@ class Bot:
 
     def _telegram(self, method, payload):
         try:
-            body, headers = (photo_form(payload) if method == 'sendPhoto' and payload.get('_upload_photo')
+            body, headers = (photo_form(payload) if method in ('sendPhoto','sendDocument') and payload.get('_upload_photo')
                              else (payload, {}))
             response = fetch(f'https://api.telegram.org/bot{self.token}/{method}', body,
-                             timeout=40 if method == 'getUpdates' else 12, extra_headers=headers)
+                             timeout=40 if method in ('getUpdates', 'sendDocument') else 12, extra_headers=headers)
         except RateLimitError as error:
-            if method in ('sendMessage', 'sendPhoto', 'editMessageText', 'editMessageCaption'):
+            if method in ('sendMessage', 'sendPhoto', 'sendDocument', 'editMessageText', 'editMessageCaption'):
                 raise DeliveryRetryError(method, payload, error.retry_after) from None
             raise
         if isinstance(response, dict) and response.get('error_code') == 429:
             delay = number((response.get('parameters') or {}).get('retry_after')) or 30
-            if method in ('sendMessage', 'sendPhoto', 'editMessageText', 'editMessageCaption'):
+            if method in ('sendMessage', 'sendPhoto', 'sendDocument', 'editMessageText', 'editMessageCaption'):
                 raise DeliveryRetryError(method, payload, delay)
             raise RateLimitError('Telegram: límite de consultas.', delay)
         if not isinstance(response, dict) or not response.get('ok'):
@@ -3642,16 +3833,18 @@ class Bot:
     def send_card(self, chat, text, markup, logo, fallback=None, last_resort=None, attempted=None, project=None):
         attempted = set() if attempted is None else attempted
         logos = logo if isinstance(logo, list) else [logo]
-        if self.scanner and hasattr(self.scanner, 'rank_images') and not (markup and project and not fallback):
+        if self.scanner and hasattr(self.scanner, 'rank_images'):
             logos, sharp = self.scanner.rank_images(logos)
             if not sharp and fallback:
                 logos, _ = self.scanner.rank_images(logos + fallback())
                 fallback = None
         caption = photo_caption(text)
+        snapshot = obj(obj(self._delivery_snapshot).get('value'))
         for url in logos:
             if not image_url(url) or url in attempted:
                 continue
             attempted.add(url)
+            snapshot['photo_source'] = url
             payload = {'chat_id':chat, 'parse_mode':'HTML'}
             if markup:
                 payload['reply_markup'] = markup
@@ -3660,12 +3853,21 @@ class Bot:
                     payload.update(text=text, link_preview_options=card_preview(url))
                     return self.api('sendMessage', payload)
                 payload.update(photo=url, caption=caption)
+                # Para una imagen medida, sube directamente los bytes de la versión elegida.
+                # Si el CDN falla al descargar, Telegram puede probar la URL.
+                hit = getattr(self.scanner, 'cache', {}).get(('image_size', url))
+                upload = bool(hit and hit[1])
                 try:
-                    return self.api('sendPhoto', payload)
+                    return self.api('sendPhoto', dict(payload, _upload_photo=True) if upload else payload)
+                except (DeliveryRetryError, RateLimitError):
+                    raise
                 except TelegramRequestError as error:
                     if error.status != 400:
                         raise
-                    return self.api('sendPhoto', dict(payload, _upload_photo=True))
+                except DataError:
+                    if not upload:
+                        continue
+                return self.api('sendPhoto', payload if upload else dict(payload, _upload_photo=True))
             except (DeliveryRetryError, RateLimitError):
                 raise
             except TelegramRequestError as error:
@@ -3677,7 +3879,37 @@ class Bot:
             return self.send_card(chat,text,markup,fallback(),last_resort=last_resort,attempted=attempted)
         if last_resort:
             return self.send_card(chat,text,markup,last_resort(),attempted=attempted)
+        snapshot.pop('photo_source', None)
         return self.send(chat,text,markup)
+
+    def send_source_image(self, msg, user):
+        # Solo URL guardada por el propio bot, ligada al mensaje y al chat.
+        chat = msg['chat']['id']
+        store = self.scanner.store
+        reply = obj(msg.get('reply_to_message'))
+        message_id = reply.get('message_id')
+        if not reply and msg['chat'].get('type') == 'private':
+            latest = store.get(f'card:{chat}:latest')
+            if latest and latest.isdigit():
+                message_id = int(latest)
+        if type(message_id) is not int:
+            return self.send(chat, 'Responde a la ficha del contrato con /foto.')
+        saved = obj(store.card_snapshot(chat, message_id))
+        url = saved.get('photo_source')
+        if not image_url(url):
+            return self.send(chat, 'No tengo la imagen de esa ficha. Vuelve a enviar el contrato y responde con /foto.')
+        now = time.monotonic()
+        if now - self.last_request.get(('foto', user), -100) < 5:
+            return self.send(chat, 'Espera unos segundos antes de pedir otra foto.')
+        self.last_request[('foto', user)] = now
+        try:
+            return self.api('sendDocument', {'chat_id':chat, 'document':url, '_upload_photo':True,
+                            'disable_content_type_detection':True,
+                            'reply_parameters':{'message_id':message_id, 'allow_sending_without_reply':True}})
+        except (DeliveryRetryError, RateLimitError, TelegramRequestError):
+            raise
+        except DataError:
+            return self.send(chat, 'No he podido recuperar la imagen. Puede haber caducado o superar el límite de 36 MB o 20 megapíxeles.')
 
     def edit_card(self,msg,text,markup):
         payload={'chat_id':msg['chat']['id'],'message_id':msg['message_id'],
@@ -3926,6 +4158,8 @@ class Bot:
         if action == 'missingpool':
             message = 'Falta la dirección del par para abrir este gráfico.'
             return self.callback_notice(callback, message) if callback else self.send(chat, message)
+        if action == 'foto' and not callback:
+            return self.send_source_image(msg, user)
         if action == 'estado' and not callback and not group and msg['chat'].get('type') == 'private':
             status, details = self.last_checks.get(chat, ('Activo. Consulta un contrato para comprobar la respuesta.', ''))
             if not self.scanner.gmgn:
