@@ -1,0 +1,31 @@
+name: Miguelote Scan
+on:
+  schedule:
+    - cron: '3,13,23,33,43,53 * * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/vigilar-render.yml']
+
+permissions: {}
+
+jobs:
+  comprobar:
+    if: github.repository == 'MigueloteCW/miguelote-scan-bot' && github.event.repository.visibility == 'public'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Comprobar el servicio de Telegram en Render
+        shell: bash
+        run: |
+          url='https://veraz-telegram-bot.onrender.com/health'
+          for intento in 1 2; do
+            if respuesta=$(curl -fsS --connect-timeout 8 --max-time 70 -H 'Cache-Control: no-cache' -w ':%{http_code}' "$url") &&
+               [[ "$respuesta" == 'Veraz Telegram service:200' ]]; then
+              echo "Render ha respondido en el intento $intento."
+              exit 0
+            fi
+            if [[ "$intento" == 1 ]]; then sleep 12; fi
+          done
+          echo '::error::Render no ha devuelto la respuesta esperada en /health. Revisa Logs en Render.'
+          exit 1
