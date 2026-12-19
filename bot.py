@@ -155,6 +155,27 @@ def retry_delay(value):
     return max(60, seconds) if seconds is not None else 300
 
 
+def gmgn_retry_delay(headers, payload):
+    """GMGN indica el fin de la pausa en segundos Unix. Respetar la espera más larga."""
+    now = time.time()
+    waits = []
+    for raw in (headers.get('X-RateLimit-Reset'), obj(payload).get('reset_at')):
+        reset = number(raw)
+        if reset is not None and now - 2 <= reset < 4102444800:
+            waits.append(max(1, math.ceil(reset - now) + 1))
+    retry = headers.get('Retry-After')
+    if retry is not None:
+        seconds = number(retry)
+        if seconds is None:
+            try:
+                seconds = parsedate_to_datetime(retry).timestamp() - now
+            except (TypeError, ValueError, OverflowError, OSError):
+                pass
+        if seconds is not None and 0 <= seconds < 4102444800 - now:
+            waits.append(max(1, math.ceil(seconds)))
+    return max(waits, default=300)
+
+
 def valid_address(value):
     if not isinstance(value, str) or not 32 <= len(value) <= 44:
         return False
@@ -329,6 +350,12 @@ def fetch(url, payload=None, timeout=20, extra_headers=None):
                    429: 'límite de consultas alcanzado'}
         if error.code == 429:
             delay = retry_delay((error.headers or {}).get('Retry-After'))
+            if host == 'openapi.gmgn.ai':
+                try:
+                    detail = json.loads(error.read(16384))
+                except (ValueError, OSError, TypeError, http.client.HTTPException):
+                    detail = {}
+                delay = gmgn_retry_delay(error.headers or {}, detail)
             if host == 'api.telegram.org':
                 try:
                     body = json.loads(error.read(16384))
@@ -542,12 +569,25 @@ class Scanner:
         if issues is not None:
             issues[key] = reason
 
-    def optional_results(self, jobs, enough_history=None):
+    def optional_results(self, jobs, enough_history=None, wallet_fallback=None):
         deadline = time.monotonic() + self.optional_timeout
         issues = {name: {} for name in jobs}
         pending = {self._optional_pool.submit(self._run_optional, self.chain, deadline, fn, issues[name]): name
                    for name, (fn, _) in jobs.items()}
         results = {name: default for name, (_, default) in jobs.items()}
+        if wallet_fallback:
+            # La muestra de carteras consume la cuota de una ráfaga entera.
+            # Dar prioridad a las fuentes directas. Se mantiene el mismo plazo total.
+            wallet_jobs = [f for f, name in pending.items() if name in (
+                'lookup', 'dev_sell_text', 'tracker', 'distribution', 'sniper_text', 'goplus')]
+            ready, _ = wait(wallet_jobs, timeout=max(0, deadline - time.monotonic()))
+            if deadline - time.monotonic() >= .5:
+                known = {pending[f]: f.result() for f in ready if not f.cancelled() and f.exception() is None}
+                supplement = wallet_fallback(known)
+                if supplement:
+                    issues['holder_sample'] = {}
+                    pending[self._optional_pool.submit(self._run_optional, self.chain, deadline,
+                            supplement, issues['holder_sample'])] = 'holder_sample'
         # Si la fuente principal ya cubre la ficha, no retener el mensaje
         # a la espera de una segunda consulta de historial.
         backup = next((f for f, name in pending.items() if name == 'coinpaprika'), None)
@@ -1695,13 +1735,14 @@ class Scanner:
             raise DataError('Consulta GMGN aplazada.')
         if delay:
             time.sleep(delay)
-        def fail(message, limited=False):
+        def fail(message, limited=False, cooldown=300):
             print('GMGN ' + command + ': ' + message, flush=True)
+            if limited:
+                # El bloqueo es global. No sumar una caché negativa de 60 s al mismo token.
+                self.gmgn_blocked_until = max(self.gmgn_blocked_until, time.time() + max(1, cooldown))
+                raise DataError(message) from None
             self.gmgn_neg[key] = time.time()
             self.cache[('gmgn_error', key)] = (time.time(), message)
-            if limited:
-                self.gmgn_blocked_until = time.time() + 300
-                raise DataError(message + ' Pausa de 5 minutos.') from None
             # A token/endpoint failure must not disable unrelated tokens and endpoints.
             raise DataError(message) from None
 
@@ -1709,11 +1750,11 @@ class Scanner:
         if remaining < 0.5:
             raise DataError('Consulta GMGN aplazada.')
         self.cache[('gmgn_last',)] = time.monotonic()
-        def rejected(report):
+        def rejected(report, cooldown=300):
             if re.search(r'\b(?:401|403)\b|unauthorized|invalid.api.key|missing.api.key', report, re.I):
                 fail('GMGN rechazó la autenticación. Comprueba la clave y los permisos.')
             if re.search(r'\b429\b|rate.?limit|too many requests|quota exceeded|insufficient credits', report, re.I):
-                fail('GMGN alcanzó el límite de consultas.', limited=True)
+                fail('GMGN alcanzó el límite de consultas.', limited=True, cooldown=cooldown)
             if re.search(r'unknown (?:option|command)|unrecognized argument', report, re.I):
                 fail('La versión instalada de gmgn-cli no reconoce la consulta.')
             fail('GMGN no devolvió datos para esta consulta.')
@@ -1721,8 +1762,7 @@ class Scanner:
             try:
                 data = self.gmgn_read(command, mint, wallet, min(5, remaining))
             except RateLimitError as exc:
-                self.gmgn_blocked_until = time.time() + exc.retry_after
-                fail('GMGN alcanzó el límite de consultas.')
+                fail('GMGN alcanzó el límite de consultas.', limited=True, cooldown=exc.retry_after)
             except DataError as exc:
                 if 'HTTP 401' in str(exc) or 'HTTP 403' in str(exc):
                     self.gmgn_blocked_until = time.time() + 60
@@ -1744,7 +1784,8 @@ class Scanner:
         if not isinstance(data, dict):
             fail('Formato GMGN no reconocido.')
         if data.get('code') not in (None, 0, '0', 200, '200') or data.get('success') is False:
-            rejected(str(data.get('code')) + ' ' + str(data.get('message') or data.get('msg') or ''))
+            rejected(str(data.get('code')) + ' ' + str(data.get('error') or '') + ' ' +
+                     str(data.get('message') or data.get('msg') or ''), gmgn_retry_delay({}, data))
         data = data.get('data', data)
         if not isinstance(data, dict):
             fail('Formato GMGN no reconocido.')
@@ -2202,6 +2243,31 @@ class Scanner:
                 result = self.tracker_sales(mint, creator)
             return result
 
+        def wallet_fallback(known):
+            # La lista de las 100 primeras carteras nunca es el recuento de holders.
+            if time.time() < self.gmgn_blocked_until:
+                return None
+            detail = obj(known.get('tracker'))
+            creator = dev_info.get('creator_address')
+            audit_data = obj(known.get('goplus'))
+            if not valid_wallet(creator, mint):
+                creator = tracker_creator(detail) if tracker else audit_data.get('creator_address')
+            security = obj(known.get('distribution'))
+            has_share = not need_dev or (
+                matches_token_context(security, mint, chain)
+                and (not creator or not security.get('creator_address')
+                     or same_token(creator, security.get('creator_address')))
+                and fraction(security.get('creator_balance_rate')) is not None)
+            if tracker and (not creator or not tracker_creator(detail) or same_token(creator, tracker_creator(detail))):
+                has_share |= percent_to_fraction(obj(obj(detail.get('risk')).get('dev')).get('percentage')) is not None
+            if chain != 'solana' and valid_wallet(creator, mint) and same_token(creator, audit_data.get('creator_address')):
+                has_share |= fraction(audit_data.get('creator_percent')) is not None
+            has_sales = known.get('dev_sell_text') in ('🔴 Sí', '🟢 No detectado')
+            has_snipers = sniper_percentage(known.get('sniper_text')) or tracker_snipers(detail)
+            if has_share and has_sales and has_snipers:
+                return None
+            return lambda: self.gmgn_query('holders', mint)
+
         jobs = {}
         if available('search') and (not gmgn_holder_count(info, mint) or (number(pair.get('priceUsd')) or 0) <= 0):
             jobs['lookup'] = (lambda: self.gmgn_lookup(mint), {})
@@ -2228,8 +2294,7 @@ class Scanner:
             jobs['coinpaprika'] = (lambda: self.coinpaprika_token(mint), {})
         if available('security') and (top is None or need_dev):
             jobs['distribution'] = (lambda: self.gmgn_query('security', mint), {})
-        if available('holders') and (need_dev or dev_info.get('creator_token_status') != 'sell'):
-            jobs['holder_sample'] = (lambda: self.gmgn_query('holders', mint), {})
+        may_need_sample = available('holders') and (need_dev or dev_info.get('creator_token_status') != 'sell')
         if (lookup_creator or (chain == 'solana' and top is None)
                 or (goplus_network(chain, mint) and (top is None or need_dev or need_supply))):
             jobs['goplus'] = (audit, {})
@@ -2259,7 +2324,7 @@ class Scanner:
                     or amount(gecko.get('circulating_supply'), positive=True))
             return bool(high and high >= price and total and circ and circ <= total * 1.000001)
 
-        results = self.optional_results(jobs, enough_history)
+        results = self.optional_results(jobs, enough_history, wallet_fallback if may_need_sample else None)
         results.setdefault('sniper_text', '🎯 Snipers —')
         if paused:
             for name in ('search', 'sniper_holders', 'dev_sales'):
